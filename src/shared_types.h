@@ -41,7 +41,7 @@ using namespace metal;
 #define MAX_PARTICLES 2500000
 #define DEFAULT_PARTICLES 1850000
 
-// Large square architectural pool inside the 192 x 120 x 192 domain
+// Large square architectural pool inside 192 x 120 x 192 domain
 #define POOL_MIN_X 14.0f
 #define POOL_MAX_X 178.0f
 #define POOL_CENTER_X 96.0f
@@ -54,7 +54,14 @@ using namespace metal;
 #define POOL_WATER_Y 36.0f
 #define POOL_WALL_TOP_Y 41.0f
 
-// Stanford Bunny physical size (world grid cells) & 3D SDF half-extent
+// Demo IDs
+#define DEMO_SPHERE_COLLISION 0u
+#define DEMO_BUNNY_POOL       1u
+#define DEMO_DOUBLE_DAM       2u
+#define DEMO_FOUNTAIN_PILLARS 3u
+#define DEMO_BUNNY_TSUNAMI    4u
+
+// Stanford Bunny physical size & 3D SDF half-extent
 #define BUNNY_SIZE 34.0f
 #define BUNNY_SDF_DIM 64
 #define BUNNY_SDF_HALF_EXT 0.65f
@@ -80,8 +87,8 @@ struct SimParams {
 
     uint32_t num_b6;
     uint32_t num_b6_groups;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t demo_id;
+    uint32_t collision_variant; // varies impact angle/offset on Space press
 
     float sim_dt;
     float time_scale;
@@ -89,9 +96,9 @@ struct SimParams {
     float bunny_density;
 
     float bunny_enabled;
-    float pad2;
-    float pad3;
-    float pad4;
+    float gravity_scale;       // 0.08..1.0 (low-G midair bloom in sphere collision!)
+    float jet_pulse;           // decaying geyser / wave surge boost [0..1]
+    float water_clarity;       // 0.5..1.5 optical tint tuning
 };
 
 struct RenderUniforms {
@@ -106,7 +113,7 @@ struct RenderUniforms {
 
     SHARED_FLOAT4 camera_pos_time; // xyz = camera world pos, w = sim_time
     SHARED_FLOAT4 light_params;    // x = intensity, y = rim, z = cos(lightAngle), w = sin(lightAngle)
-    SHARED_FLOAT4 render_flags;    // x = fluid_mode, y = bunny_material, z = 0, w = 0
+    SHARED_FLOAT4 render_flags;    // x = fluid_mode, y = bunny_material, z = demo_id, w = pool_wall_height
 };
 
 struct CullParams {
@@ -121,10 +128,9 @@ struct VisibleInstance {
     uint32_t packed_color_rim;
 };
 
-// Smooth Stanford Bunny mesh vertex (32 bytes, packed float4s)
 struct MeshVertex {
-    SHARED_FLOAT4 position; // xyz = normalized position, w = 0
-    SHARED_FLOAT4 normal;   // xyz = unit smooth normal, w = 0
+    SHARED_FLOAT4 position;
+    SHARED_FLOAT4 normal;
 };
 
 struct DrawIndirectArgs {

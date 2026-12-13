@@ -351,14 +351,15 @@ inline float3x3 compute_affine_momentum(
     float3x3 C,
     float dt
 ) {
-    const float stiffness    = 3.0f;
-    const float rest_density = 2.55f;
-    const float viscosity    = 0.12f;
+    const float stiffness    = 2.4f;
+    const float rest_density = 2.30f;
+    const float viscosity    = 0.14f;
 
-    float volume   = 1.0f / max(density, 0.2f);
-    float ratio    = min(density / rest_density, 2.5f);
+    float volume   = 1.0f / max(density, 0.25f);
+    float ratio    = min(density / rest_density, 2.4f);
     float r2       = ratio * ratio;
-    float pressure = max(-0.1f, stiffness * (r2 * r2 - 1.0f));
+    // Strictly non-negative pressure prevents tensile clumping / dimples on calm glass surfaces
+    float pressure = max(0.0f, stiffness * (r2 * r2 - 1.0f));
 
     float3x3 stress = viscosity * (C + transpose(C));
     stress[0][0] -= pressure;

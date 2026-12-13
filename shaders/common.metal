@@ -31,6 +31,40 @@ inline float sd_box(float3 p, float3 b) {
     return length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
 }
 
+inline float sd_cyl_y(float3 p, float r, float hh) {
+    float2 d = float2(length(p.xz) - r, abs(p.y) - hh);
+    return min(max(d.x, d.y), 0.0f) + length(max(d, 0.0f));
+}
+
+// =========================================================================
+// Architectural Pillars SDF (used in Demo 3: Fountain Vortex & Pillars)
+// 4 sleek cylindrical travertine gallery columns around the central geyser
+// =========================================================================
+
+inline float pillars_sdf(float3 p) {
+    // Mirror into positive quadrant around pool center (96, y, 96)
+    float3 q = float3(fabs(p.x - POOL_CENTER_X), p.y, fabs(p.z - POOL_CENTER_Z));
+    // Four columns at (96 ± 40, y in [8, 52], 96 ± 40), radius 9.5
+    float d_col = sd_cyl_y(q - float3(40.0f, 30.0f, 40.0f), 9.5f, 22.0f) - 0.5f;
+    // Sleek circular fountain nozzle plinth at center (96, y in [8, 15], 96), radius 11.0
+    float d_noz = sd_cyl_y(p - float3(POOL_CENTER_X, 11.5f, POOL_CENTER_Z), 11.0f, 3.5f) - 0.4f;
+    return min(d_col, d_noz);
+}
+
+inline float3 pillars_normal(float3 p) {
+    const float e = 0.08f;
+    float3 k0 = float3( 1.0f, -1.0f, -1.0f);
+    float3 k1 = float3(-1.0f, -1.0f,  1.0f);
+    float3 k2 = float3(-1.0f,  1.0f, -1.0f);
+    float3 k3 = float3( 1.0f,  1.0f,  1.0f);
+    return normalize(
+        k0 * pillars_sdf(p + k0 * e) +
+        k1 * pillars_sdf(p + k1 * e) +
+        k2 * pillars_sdf(p + k2 * e) +
+        k3 * pillars_sdf(p + k3 * e)
+    );
+}
+
 // =========================================================================
 // Exact Hardware-Trilinear 64^3 3D Signed Distance Field for Stanford Bunny
 // =========================================================================
