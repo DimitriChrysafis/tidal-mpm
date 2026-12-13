@@ -7,11 +7,11 @@ struct OrbitCamera {
     float pitch = -0.34f;
     float distance = 195.0f;
     float minDistance = 24.0f;
-    float maxDistance = 580.0f;
-    float fovY = 45.0f * (3.14159265f / 180.0f);
+    float maxDistance = 1400.0f;
+    float fovY = 50.0f * (3.14159265f / 180.0f);
     float aspect = 16.0f / 10.0f;
-    float nearZ = 0.25f;
-    float farZ = 4000.0f;
+    float nearZ = 0.5f;
+    float farZ = 7500.0f;
 
     bool followBoat = true;
     simd_float3 followOffset = simd_make_float3(0.0f, 4.0f, 0.0f);

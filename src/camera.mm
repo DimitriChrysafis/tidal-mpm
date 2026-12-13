@@ -46,7 +46,7 @@ void OrbitCamera::setAspect(float width, float height) {
 
 void OrbitCamera::orbit(float dx, float dy) {
     yaw -= dx * 0.0055f;
-    pitch = std::clamp(pitch - dy * 0.0055f, -1.48f, 0.45f);
+    pitch = std::clamp(pitch - dy * 0.0055f, -1.48f, 0.98f);
     rebuildMatrices();
 }
 
@@ -68,7 +68,7 @@ void OrbitCamera::zoom(float scrollDelta) {
 
 void OrbitCamera::moveWASD(float forward, float right, float up, float dt) {
     if (forward == 0.0f && right == 0.0f && up == 0.0f) return;
-    float spd = 95.0f * std::min(dt, 0.05f);
+    float spd = 165.0f * std::min(dt, 0.05f);
     simd_float3 fwd = simd_make_float3(-invView.columns[2].x, 0.0f, -invView.columns[2].z);
     float fl = simd_length(fwd);
     if (fl > 1e-4f) fwd /= fl;
@@ -103,6 +103,7 @@ void OrbitCamera::rebuildMatrices() {
         distance * cp * cy
     );
     position = target + offset;
+    position.y = std::max(position.y, -280.0f);
     view = makeLookAtRH(position, target, simd_make_float3(0.0f, 1.0f, 0.0f));
     invView = simd_inverse(view);
     proj = makePerspectiveRH_ZO(fovY, aspect, nearZ, farZ);
