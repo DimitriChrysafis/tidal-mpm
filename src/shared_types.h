@@ -22,56 +22,54 @@ using namespace metal;
 #define SHARED_MAT4   simd_float4x4
 #endif
 
-// Grid and particle constants (168 x 144 x 264 -> 28 x 24 x 44 = 29,568 B6 bins, 21 x 18 x 33 = 12,474 8^3 blocks)
-#define GRID_X 168
-#define GRID_Y 144
-#define GRID_Z 264
+// Grid dimensions: 192 x 120 x 192 -> B6: 32 x 20 x 32 = 20,480 bins, 8^3 blocks: 24 x 15 x 24 = 8,640
+#define GRID_X 192
+#define GRID_Y 120
+#define GRID_Z 192
 
-#define BLOCKS_X 21
-#define BLOCKS_Y 18
-#define BLOCKS_Z 33
+#define BLOCKS_X 24
+#define BLOCKS_Y 15
+#define BLOCKS_Z 24
 #define TOTAL_BLOCKS (BLOCKS_X * BLOCKS_Y * BLOCKS_Z)
 
-#define B6_X 28
-#define B6_Y 24
-#define B6_Z 44
+#define B6_X 32
+#define B6_Y 20
+#define B6_Z 32
 #define NUM_B6 (B6_X * B6_Y * B6_Z)
-#define NUM_B6_GROUPS 29
+#define NUM_B6_GROUPS 20
 
 #define MAX_PARTICLES 2500000
-#define DEFAULT_PARTICLES 1650000
+#define DEFAULT_PARTICLES 1850000
 
-// River / indoor wave-flume geometry in grid coordinates
-#define FLUME_MIN_X 24.0f
-#define FLUME_MAX_X 144.0f
-#define FLUME_CENTER_X 84.0f
-#define FLUME_HALF_W 60.0f
+// Large square architectural pool inside the 192 x 120 x 192 domain
+#define POOL_MIN_X 14.0f
+#define POOL_MAX_X 178.0f
+#define POOL_CENTER_X 96.0f
 
-#define FLUME_FLOOR_Y 10.0f
-#define FLUME_WATER_Y 30.0f
-#define FLUME_WALL_TOP_Y 56.0f
+#define POOL_MIN_Z 14.0f
+#define POOL_MAX_Z 178.0f
+#define POOL_CENTER_Z 96.0f
 
-#define FLUME_MIN_Z 16.0f
-#define FLUME_MAX_Z 236.0f
-#define FLUME_CENTER_Z 126.0f
-#define FLUME_HALF_L 110.0f
+#define POOL_FLOOR_Y 8.0f
+#define POOL_WATER_Y 36.0f
+#define POOL_WALL_TOP_Y 41.0f
 
-// 3DBenchy physical scale (length in grid cells)
-#define BENCHY_LENGTH 42.0f
+// Stanford Bunny physical size (world grid cells) & 3D SDF half-extent
+#define BUNNY_SIZE 34.0f
+#define BUNNY_SDF_DIM 64
+#define BUNNY_SDF_HALF_EXT 0.65f
 
 #define FP_MULT 10000000.0f
 #define INV_FP_MULT 1e-7f
 
-// 6-DOF Rigid-Body Boat State (128 bytes, 16-byte aligned, GPU-updated & CPU-readable)
-struct BoatState {
-    SHARED_FLOAT4 pos_scale;      // xyz = CG world position, w = L_s (BENCHY_LENGTH)
-    SHARED_FLOAT4 quat;           // (x, y, z, w) unit quaternion (body -> world)
-    SHARED_FLOAT4 vel_throttle;   // xyz = linear velocity, w = current prop angular rate (rad/s)
-    SHARED_FLOAT4 omega_prop;     // xyz = angular velocity (body frame), w = prop angle (rad)
-    SHARED_FLOAT4 rudder_ctrl;    // x = rudder angle (rad), y = integral yaw err, z = target Z, w = thrust
-    SHARED_FLOAT4 metrics;        // x = submerged frac, y = roll rad, z = pitch rad, w = yaw rad
-    SHARED_FLOAT4 probe_avg;      // xyz = avg water velocity under hull, w = avg surface Y
-    SHARED_FLOAT4 extra;          // x = prop wash dU, y = rogue wave phase, z = debug, w = 0
+// 6-DOF Rigid-Body Stanford Bunny State (96 bytes, 16-byte aligned)
+struct BunnyState {
+    SHARED_FLOAT4 pos_scale;   // xyz = world center, w = scale (BUNNY_SIZE)
+    SHARED_FLOAT4 quat;        // (x, y, z, w) unit quaternion (body -> world)
+    SHARED_FLOAT4 vel_density; // xyz = linear velocity, w = relative density (water = 1.0)
+    SHARED_FLOAT4 omega_pad;   // xyz = angular velocity (body frame), w = submerged fraction
+    SHARED_FLOAT4 metrics;     // x = avg water surf Y, y = speed, z = impact timer, w = 0
+    SHARED_FLOAT4 extra;       // reserved
 };
 
 struct SimParams {
@@ -80,25 +78,20 @@ struct SimParams {
     uint32_t frame_index;
     uint32_t slice_stride;
 
-    uint32_t max_recycle;
     uint32_t num_b6;
     uint32_t num_b6_groups;
     uint32_t pad0;
+    uint32_t pad1;
 
     float sim_dt;
     float time_scale;
     float sim_time;
-    float flow_speed;             // oncoming river speed toward -Z (cells / sim-unit)
+    float bunny_density;
 
-    float wave_amp;               // wave paddle amplitude
-    float wave_freq;              // wave frequency
-    float rogue_wave;             // decaying rogue wave surge impulse [0..1]
-    float throttle_cmd;           // user throttle multiplier [0..2.2]
-
-    float steer_cmd;              // manual rudder/heading offset [-0.6..0.6]
-    float slope_sin;              // optional slight riverbed tilt
-    float slope_cos;
-    float boat_enabled;           // 1.0 = active boat FSI
+    float bunny_enabled;
+    float pad2;
+    float pad3;
+    float pad4;
 };
 
 struct RenderUniforms {
@@ -113,7 +106,7 @@ struct RenderUniforms {
 
     SHARED_FLOAT4 camera_pos_time; // xyz = camera world pos, w = sim_time
     SHARED_FLOAT4 light_params;    // x = intensity, y = rim, z = cos(lightAngle), w = sin(lightAngle)
-    SHARED_FLOAT4 wave_visual;     // x = paddle_z, y = fluid_mode, z = flow_speed, w = hull_color_mode
+    SHARED_FLOAT4 render_flags;    // x = fluid_mode, y = bunny_material, z = 0, w = 0
 };
 
 struct CullParams {
@@ -128,15 +121,12 @@ struct VisibleInstance {
     uint32_t packed_color_rim;
 };
 
-// Procedural 3DBenchy vertex (64 bytes, 16-byte aligned simd_float3 fields)
-struct BenchyVertex {
-    SHARED_FLOAT3 position;
-    float mat_id;                 // 0=terracotta hull, 1=white cabin/deck, 2=dark trim/glass, 3=brass prop, 4=steel
-    SHARED_FLOAT3 normal;
-    float part_group;             // 0=static hull/cabin, 1=spinning propeller+shaft, 2=steering rudder
+// Smooth Stanford Bunny mesh vertex (32 bytes, packed float4s)
+struct MeshVertex {
+    SHARED_FLOAT4 position; // xyz = normalized position, w = 0
+    SHARED_FLOAT4 normal;   // xyz = unit smooth normal, w = 0
 };
 
-// Metal indirect draw arguments matching MTLDrawPrimitivesIndirectArguments
 struct DrawIndirectArgs {
     uint32_t vertexCount;
     uint32_t instanceCount;
@@ -144,7 +134,6 @@ struct DrawIndirectArgs {
     uint32_t baseInstance;
 };
 
-// Metal indirect dispatch arguments matching MTLDispatchThreadgroupsIndirectArguments
 struct DispatchIndirectArgs {
     uint32_t threadgroupsPerGridX;
     uint32_t threadgroupsPerGridY;

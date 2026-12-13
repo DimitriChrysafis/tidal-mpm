@@ -284,31 +284,29 @@ inline float foam_streaks(float2 p) {
     return streak * 0.62f + fine * 0.38f;
 }
 
-// River flows toward -Z -> advect ripples along -Z (`wp.z + t * speed`)
-inline float3 capillary_ripple_grad(float3 wp, float t, float flow_s) {
-    float2 p = float2(wp.x, wp.z + wp.y * 0.45f + t * (5.0f + flow_s * 2.5f));
-    float2 k1 = float2(0.32f,  0.46f);
-    float2 k2 = float2(-0.68f, 0.52f);
-    float2 k3 = float2(0.95f, -0.80f);
-    float2 k4 = float2(-1.50f,-1.22f);
+// Subtle calm-pool capillary micro-ripples (gentle radial shimmer, zero unidirectional river drift!)
+inline float3 capillary_ripple_grad(float3 wp, float t) {
+    float2 p = wp.xz;
+    float2 k1 = float2(0.32f,  0.44f);
+    float2 k2 = float2(-0.62f, 0.50f);
+    float2 k3 = float2(0.88f, -0.76f);
 
-    float2 g = k1 * (cos(dot(p, k1) + t * 2.1f) * 0.40f)
-             + k2 * (cos(dot(p, k2) - t * 3.2f) * 0.28f)
-             + k3 * (cos(dot(p, k3) + t * 4.4f) * 0.19f)
-             + k4 * (cos(dot(p, k4) - t * 5.6f) * 0.11f);
-    return float3(g.x, g.y * 0.24f, g.y);
+    float2 g = k1 * (cos(dot(p, k1) + t * 1.4f) * 0.35f)
+             + k2 * (cos(dot(p, k2) - t * 2.1f) * 0.24f)
+             + k3 * (cos(dot(p, k3) + t * 2.8f) * 0.16f);
+    return float3(g.x, 0.0f, g.y);
 }
 
 inline float water_caustics(float3 bg_wp, float t) {
-    float2 p = float2(bg_wp.x, bg_wp.z + t * 5.0f);
-    float2 p1 = p * 0.26f;
-    float w1 = sin(p1.x * 1.35f + sin(p1.y * 1.15f + t * 1.7f))
-             * cos(p1.y * 1.25f + cos(p1.x * 0.95f - t * 1.3f));
-    float2 p2 = float2(p.x * 0.72f - p.y * 0.69f, p.x * 0.69f + p.y * 0.72f) * 0.41f + float2(t * 0.38f, t * 1.55f);
-    float w2 = sin(p2.x * 1.42f + cos(p2.y * 1.32f - t * 1.9f))
-             * cos(p2.y * 1.18f + sin(p2.x * 1.22f + t * 1.5f));
+    float2 p = bg_wp.xz;
+    float2 p1 = p * 0.24f;
+    float w1 = sin(p1.x * 1.35f + sin(p1.y * 1.15f + t * 1.3f))
+             * cos(p1.y * 1.25f + cos(p1.x * 0.95f - t * 1.1f));
+    float2 p2 = float2(p.x * 0.72f - p.y * 0.69f, p.x * 0.69f + p.y * 0.72f) * 0.38f + float2(t * 0.25f, -t * 0.35f);
+    float w2 = sin(p2.x * 1.42f + cos(p2.y * 1.32f - t * 1.4f))
+             * cos(p2.y * 1.18f + sin(p2.x * 1.22f + t * 1.2f));
     float ridge = 1.0f - fabs(w1 + w2) * 0.60f;
-    return pow(clamp(ridge, 0.0f, 1.0f), 5.4f);
+    return pow(clamp(ridge, 0.0f, 1.0f), 5.2f);
 }
 
 inline float3 water_studio_sky(float3 rd, float3 sun_dir) {
@@ -404,8 +402,8 @@ fragment float4 fs_ssfr_composite(
     float t = u.camera_pos_time.w;
 
     float3 n_world = normalize((u.inv_view * float4(n_view, 0.0f)).xyz);
-    float ripple_amp = (0.025f + 0.052f * clamp(speed_smooth, 0.0f, 1.0f)) * smoothstep(0.12f, 1.4f, eff_depth);
-    n_world = normalize(n_world + capillary_ripple_grad(world_pos, t, u.wave_visual.z) * ripple_amp);
+    float ripple_amp = (0.010f + 0.045f * clamp(speed_smooth, 0.0f, 1.0f)) * smoothstep(0.12f, 1.4f, eff_depth);
+    n_world = normalize(n_world + capillary_ripple_grad(world_pos, t) * ripple_amp);
     float3 n_view_rip = normalize((u.view * float4(n_world, 0.0f)).xyz);
 
     float light_int = u.light_params.x;
@@ -453,9 +451,9 @@ fragment float4 fs_ssfr_composite(
         bg_col += float3(0.82f, 0.97f, 1.00f) * (caust * depth_fade * sun_fac * 0.58f * light_int);
     }
 
-    // Crystal alpine Beer-Lambert volume + volumetric scattering + backlit SSS
-    float3 sigma_a = float3(0.145f, 0.038f, 0.015f);
-    float3 trans = exp(-eff_depth * sigma_a * 0.56f);
+    // Crystal-clear swimming-pool turquoise Beer-Lambert absorption
+    float3 sigma_a = float3(0.125f, 0.028f, 0.012f);
+    float3 trans = exp(-eff_depth * sigma_a * 0.46f);
 
     float ndl_sun = max(dot(n_world, sun_dir), 0.0f);
     float ndl_fill = max(dot(n_world, fill_dir), 0.0f);
@@ -488,14 +486,14 @@ fragment float4 fs_ssfr_composite(
 
     float3 water_col = mix(body_col, env_col, clamp(fresnel * 0.92f, 0.02f, 0.94f)) + spec_col;
 
-    // Selective breaking-crest, bow-wave, and prop-wash whitewater foam
+    // Selective splash-crown & aerated whitewater foam
     float crest_cue = smoothstep(0.24f, 0.70f, curvature);
-    float prop_wash_cue = smoothstep(0.72f, 1.00f, speed_smooth);
-    float spray_cue = smoothstep(0.58f, 0.95f, speed_smooth) * (1.0f - smoothstep(0.35f, 1.8f, eff_depth));
-    float foam_energy = clamp(crest_cue * 0.78f + prop_wash_cue * 0.72f + spray_cue * 0.54f, 0.0f, 1.0f);
+    float splash_cue = smoothstep(0.52f, 0.95f, speed_smooth);
+    float spray_cue = smoothstep(0.45f, 0.88f, speed_smooth) * (1.0f - smoothstep(0.35f, 2.2f, eff_depth));
+    float foam_energy = clamp(crest_cue * 0.72f + splash_cue * 0.68f + spray_cue * 0.60f, 0.0f, 1.0f);
 
     if (foam_energy > 0.08f) {
-        float2 f_uv = float2(world_pos.x * 0.34f, (world_pos.z + world_pos.y * 0.55f + t * 8.0f) * 0.14f);
+        float2 f_uv = world_pos.xz * 0.30f + float2(world_pos.y * 0.22f, -t * 1.2f);
         float f_tex = foam_streaks(f_uv);
         float soft_froth = smoothstep(0.60f - foam_energy * 0.42f, 0.85f - foam_energy * 0.26f, f_tex)
                          * smoothstep(0.08f, 0.36f, foam_energy);

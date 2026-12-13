@@ -352,8 +352,8 @@ inline float3x3 compute_affine_momentum(
     float dt
 ) {
     const float stiffness    = 3.0f;
-    const float rest_density = 3.4f;
-    const float viscosity    = 0.1f;
+    const float rest_density = 2.55f;
+    const float viscosity    = 0.12f;
 
     float volume   = 1.0f / max(density, 0.2f);
     float ratio    = min(density / rest_density, 2.5f);

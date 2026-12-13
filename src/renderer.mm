@@ -18,7 +18,7 @@ static id<MTLComputePipelineState> makeComputePSO(id<MTLDevice> dev, id<MTLLibra
 }
 
 FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPixelFormat colorFormat,
-                             const std::vector<BenchyVertex>& benchyVerts)
+                             const std::vector<MeshVertex>& bunnyVerts)
     : device_(device), colorFormat_(colorFormat) {
     uniformBuf_ = [device newBufferWithLength:sizeof(RenderUniforms) options:MTLResourceStorageModeShared];
     cullParamsBuf_ = [device newBufferWithLength:sizeof(CullParams) options:MTLResourceStorageModeShared];
@@ -31,11 +31,11 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
     DrawIndirectArgs initDraw = { 4u, 0u, 0u, 0u };
     memcpy(drawArgsBuf_.contents, &initDraw, sizeof(initDraw));
 
-    benchyVertCount_ = (uint32_t)benchyVerts.size();
-    size_t vbBytes = std::max<size_t>(sizeof(BenchyVertex), benchyVerts.size() * sizeof(BenchyVertex));
-    benchyVertBuf_ = [device newBufferWithLength:vbBytes options:MTLResourceStorageModeShared];
-    if (!benchyVerts.empty()) {
-        memcpy(benchyVertBuf_.contents, benchyVerts.data(), benchyVerts.size() * sizeof(BenchyVertex));
+    bunnyVertCount_ = (uint32_t)bunnyVerts.size();
+    size_t vbBytes = std::max<size_t>(sizeof(MeshVertex), bunnyVerts.size() * sizeof(MeshVertex));
+    bunnyVertBuf_ = [device newBufferWithLength:vbBytes options:MTLResourceStorageModeShared];
+    if (!bunnyVerts.empty()) {
+        memcpy(bunnyVertBuf_.contents, bunnyVerts.data(), bunnyVerts.size() * sizeof(MeshVertex));
     }
 
     // Compute PSOs
@@ -74,15 +74,15 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         if (err) fprintf(stderr, "scenePSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
-    // 2. 3DBenchy + spinning brass propeller mesh pipeline
+    // 2. Canonical 69k-triangle Stanford Bunny PBR pipeline
     {
         MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_benchy"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_benchy"];
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_bunny"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_bunny"];
         rpd.colorAttachments[0].pixelFormat = colorFormat_;
         rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        benchyPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "benchyPSO error: %s\n", err.localizedDescription.UTF8String);
+        bunnyPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "bunnyPSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
     // 3. Particle spheres pipeline
@@ -214,7 +214,7 @@ void FluidRenderer::appendCull(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> p
 void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
                                  MTLRenderPassDescriptor* viewPassDesc,
                                  id<MTLTexture> drawableTex,
-                                 id<MTLBuffer> boatBuffer,
+                                 id<MTLBuffer> bunnyBuffer,
                                  uint32_t numParticles,
                                  bool fluidMode) {
     uint32_t dw = (uint32_t)drawableTex.width;
@@ -235,27 +235,24 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
 
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
 
-        // 1. Studio sky + architectural wave-flume
         [enc setRenderPipelineState:scenePSO_];
         [enc setDepthStencilState:depthAlwaysWrite_];
         [enc setFragmentBuffer:uniformBuf_ offset:0 atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        // 2. 3DBenchy + spinning brass propeller + steering rudder
-        if (benchyVertCount_ > 0) {
-            [enc setRenderPipelineState:benchyPSO_];
+        if (bunnyVertCount_ > 0) {
+            [enc setRenderPipelineState:bunnyPSO_];
             [enc setDepthStencilState:depthLessWrite_];
             [enc setCullMode:MTLCullModeBack];
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-            [enc setVertexBuffer:benchyVertBuf_ offset:0 atIndex:0];
+            [enc setVertexBuffer:bunnyVertBuf_ offset:0 atIndex:0];
             [enc setVertexBuffer:uniformBuf_ offset:0 atIndex:1];
-            [enc setVertexBuffer:boatBuffer offset:0 atIndex:2];
+            [enc setVertexBuffer:bunnyBuffer offset:0 atIndex:2];
             [enc setFragmentBuffer:uniformBuf_ offset:0 atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:benchyVertCount_];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:bunnyVertCount_];
             [enc setCullMode:MTLCullModeNone];
         }
 
-        // 3. Hi-Z-culled velocity-colored fluid spheres
         if (numParticles > 0) {
             [enc setRenderPipelineState:spherePSO_];
             [enc setDepthStencilState:depthLessWrite_];
@@ -269,8 +266,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         return;
     }
 
-    // --- Photorealistic Native Metal SSFR Fluid Mode ---
-    // Pass 1: Opaque Background (Wave-Flume + 3DBenchy + Spinning Brass Propeller) -> bgColorTex + bgDepthTex
+    // --- Photorealistic Native Metal SSFR Pool Water Mode ---
     {
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = bgColorTex_;
@@ -288,16 +284,16 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentBuffer:uniformBuf_ offset:0 atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        if (benchyVertCount_ > 0) {
-            [enc setRenderPipelineState:benchyPSO_];
+        if (bunnyVertCount_ > 0) {
+            [enc setRenderPipelineState:bunnyPSO_];
             [enc setDepthStencilState:depthLessWrite_];
             [enc setCullMode:MTLCullModeBack];
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-            [enc setVertexBuffer:benchyVertBuf_ offset:0 atIndex:0];
+            [enc setVertexBuffer:bunnyVertBuf_ offset:0 atIndex:0];
             [enc setVertexBuffer:uniformBuf_ offset:0 atIndex:1];
-            [enc setVertexBuffer:boatBuffer offset:0 atIndex:2];
+            [enc setVertexBuffer:bunnyBuffer offset:0 atIndex:2];
             [enc setFragmentBuffer:uniformBuf_ offset:0 atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:benchyVertCount_];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:bunnyVertCount_];
             [enc setCullMode:MTLCullModeNone];
         }
         [enc endEncoding];

@@ -5,10 +5,10 @@
 
 class MLSMPMSimulator {
 public:
-    MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library);
+    MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, id<MTLTexture> bunnySdfTex);
 
-    void reset(uint32_t targetParticles = DEFAULT_PARTICLES);
-    void triggerRogueWave();
+    void resetPool(uint32_t targetParticles = DEFAULT_PARTICLES);
+    void dropBunny(float heightY = 82.0f, float xOffset = 0.0f, float zOffset = 0.0f, bool randomTilt = true);
 
     void step(id<MTLCommandBuffer> cmdBuf,
               float deltaTime,
@@ -16,37 +16,30 @@ public:
               const std::function<void(id<MTLComputeCommandEncoder>, id<MTLBuffer>, uint32_t)>& onAfterCompute);
 
     id<MTLBuffer> activePosBuffer() const { return posBufs_[bufIdx_]; }
-    id<MTLBuffer> boatBuffer() const { return boatBuf_; }
-    BoatState readBoatState() const;
-    float currentPaddleZ() const;
+    id<MTLBuffer> bunnyBuffer() const { return bunnyBuf_; }
+    BunnyState readBunnyState() const;
 
-    // Live tunable parameters
     uint32_t numParticles = 0;
     uint32_t targetParticles = DEFAULT_PARTICLES;
     float timeScale = 1.0f;
-    float flowSpeed = 1.35f;
-    float waveAmp = 0.85f;
-    float waveFreq = 1.85f;
-    float throttleCmd = 1.15f;
-    float steerCmd = 0.0f;
-    float rogueWave = 0.0f;
+    float bunnyDensity = 0.72f;
+    float dropHeight = 82.0f;
     float simTime = 0.0f;
-    bool boatEnabled = true;
+    bool bunnyEnabled = true;
 
 private:
-    // Split 40B SoA particle buffers (ping-pong [0]/[1], Private GPU storage)
+    id<MTLTexture> bunnySdfTex_;
+
     id<MTLBuffer> posBufs_[2];
     id<MTLBuffer> velBufs_[2];
     id<MTLBuffer> c03Bufs_[2];
     id<MTLBuffer> c47Bufs_[2];
 
-    // Grid & sparse active blocks (Private GPU storage)
     id<MTLBuffer> cellBuf_;
     id<MTLBuffer> dirtyBuf_;
     id<MTLBuffer> activeBlocksBuf_;
-    id<MTLBuffer> indirectBufs_[2]; // ping-pong DispatchIndirectArgs
+    id<MTLBuffer> indirectBufs_[2];
 
-    // B6 counting sort buffers (Private GPU storage)
     id<MTLBuffer> b6CountsBuf_;
     id<MTLBuffer> b6OffsetsBuf_;
     id<MTLBuffer> b6GroupMetaBuf_;
@@ -55,14 +48,11 @@ private:
     id<MTLBuffer> activeB6Buf_;
     id<MTLBuffer> b6IndirectBuf_;
 
-    // Shared small buffers (uniforms + 6-DOF boat state)
     id<MTLBuffer> simParamsBuf_;
-    id<MTLBuffer> boatBuf_;
+    id<MTLBuffer> bunnyBuf_;
 
-    // Compute pipelines
     id<MTLComputePipelineState> emitParticlesPSO_;
     id<MTLComputePipelineState> emitHistPSO_;
-    id<MTLComputePipelineState> histPSO_;
     id<MTLComputePipelineState> scanBlocksPSO_;
     id<MTLComputePipelineState> scanGroupsPSO_;
     id<MTLComputePipelineState> finalizeBinsPSO_;
@@ -75,12 +65,13 @@ private:
     id<MTLComputePipelineState> updateGridPSO_;
     id<MTLComputePipelineState> g2pSub0PSO_;
     id<MTLComputePipelineState> g2pSub1PSO_;
-    id<MTLComputePipelineState> updateBoatPSO_;
+    id<MTLComputePipelineState> updateBunnyPSO_;
 
     uint32_t bufIdx_ = 0;
     uint32_t frameIndex_ = 0;
     uint32_t framesSinceSort_ = 0;
     uint32_t sortInterval_ = 1;
+    uint32_t dropCounter_ = 0;
     bool needsFullClear_ = true;
     bool sortPending_ = true;
 };

@@ -7,7 +7,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "shared_types.h"
-#include "benchy_mesh.h"
+#include "bunny_mesh.h"
 #include "camera.h"
 #include "simulator.h"
 #include "renderer.h"
@@ -97,7 +97,7 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
                                          uint32_t w, uint32_t h,
                                          float radius,
                                          bool fluidMode,
-                                         int hullColorMode) {
+                                         int matMode) {
     RenderUniforms u = {};
     u.texel_size      = simd_make_float2(1.0f / (float)std::max(1u, w), 1.0f / (float)std::max(1u, h));
     u.sphere_diameter = radius * 2.0f;
@@ -108,16 +108,15 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
     u.inv_view        = cam.invView;
     u.camera_pos_time = simd_make_float4(cam.position.x, cam.position.y, cam.position.z, sim.simTime);
     u.light_params    = simd_make_float4(1.0f, 0.35f, 1.0f, 0.0f);
-    u.wave_visual     = simd_make_float4(sim.currentPaddleZ(), fluidMode ? 1.0f : 0.0f, sim.flowSpeed, (float)hullColorMode);
+    u.render_flags    = simd_make_float4(fluidMode ? 1.0f : 0.0f, (float)matMode, 0.0f, 0.0f);
     return u;
 }
 
-// Offscreen GPU benchmark & visual verification harness (renders & exits cleanly, zero lingering processes)
 static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const std::string& outDir) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
-    std::vector<BenchyVertex> mesh = buildBenchyMesh();
-    MLSMPMSimulator sim(device, library);
-    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, mesh);
+    BunnyAssets assets = loadStanfordBunnyAssets(device);
+    MLSMPMSimulator sim(device, library, assets.sdfTexture);
+    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, assets.vertices);
 
     const uint32_t W = 1600, H = 1000;
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -130,13 +129,13 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     OrbitCamera cam;
     cam.setAspect((float)W, (float)H);
     cam.followBoat = false;
-    cam.target = simd_make_float3(FLUME_CENTER_X, FLUME_WATER_Y + 4.0f, 130.0f);
-    cam.yaw = 0.68f;
-    cam.pitch = -0.34f;
-    cam.distance = 155.0f;
+    cam.target = simd_make_float3(POOL_CENTER_X, POOL_WATER_Y + 2.0f, POOL_CENTER_Z);
+    cam.yaw = 0.62f;
+    cam.pitch = -0.44f;
+    cam.distance = 225.0f;
     cam.rebuildMatrices();
 
-    const float radius = 0.68f;
+    const float radius = 0.72f;
     auto runFrame = [&](bool fluidMode, float dt, double* gpuMsOut) {
         RenderUniforms ru = makeRenderUniforms(cam, sim, W, H, radius, fluidMode, 0);
         renderer.updateUniforms(ru);
@@ -145,84 +144,57 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         sim.step(cb, dt,
                  [&](id<MTLBlitCommandEncoder> blit, uint32_t n) { renderer.prepareCull(blit, n); },
                  [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> pos, uint32_t n) { renderer.appendCull(enc, pos, n); });
-        renderer.encodeRender(cb, nil, offscreenTex, sim.boatBuffer(), sim.numParticles, fluidMode);
+        renderer.encodeRender(cb, nil, offscreenTex, sim.bunnyBuffer(), sim.numParticles, fluidMode);
         [cb commit];
         [cb waitUntilCompleted];
-        if (gpuMsOut) {
-            *gpuMsOut = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-        }
+        if (gpuMsOut) *gpuMsOut = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     };
 
-    // Warmup 90 frames + send a rogue wave so waves, bow spray, and rocking are fully developed!
-    for (int f = 0; f < 90; f++) {
-        if (f == 45) sim.triggerRogueWave();
+    // Shot 1: Mid-impact giant crown splash! (~32 frames after drop from Y=82)
+    for (int f = 0; f < 34; f++) {
         runFrame(true, 1.0f / 60.0f, nullptr);
     }
+    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bunny_splash_impact.png");
+    BunnyState bImpact = sim.readBunnyState();
 
-    // Measure Fluid Mode GPU frame time over 40 frames
+    // Shot 2: Deep underwater plunge + soaring crown plume (~58 frames)
     double fluidGpuSum = 0.0;
-    for (int f = 0; f < 40; f++) {
+    for (int f = 0; f < 30; f++) {
         double ms = 0.0;
         runFrame(true, 1.0f / 60.0f, &ms);
         fluidGpuSum += ms;
     }
-    double fluidAvgMs = fluidGpuSum / 40.0;
-    BoatState b = sim.readBoatState();
+    double fluidAvgMs = fluidGpuSum / 30.0;
+    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bunny_splash_crown.png");
 
-    // Shot 1: Wide Fluid Water Mode
-    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bench_water_wide.png");
+    // Shot 3: Rising back up & bobbing with concentric pool ring waves (~125 frames)
+    for (int f = 0; f < 65; f++) {
+        runFrame(true, 1.0f / 60.0f, nullptr);
+    }
+    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bunny_bobbing_ripples.png");
+    BunnyState bBob = sim.readBunnyState();
 
-    // Shot 2: Close-up 3/4 stern/side view highlighting 3DBenchy, spinning brass propeller, and prop-wash wake!
-    cam.target = b.pos_scale.xyz + simd_make_float3(0.0f, 3.5f, -4.0f);
-    cam.yaw = 2.38f;
-    cam.pitch = -0.24f;
-    cam.distance = 68.0f;
-    cam.rebuildMatrices();
-    runFrame(true, 1.0f / 60.0f, nullptr);
-    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bench_water_stern_closeup.png");
-
-    // Shot 3: Close-up 3/4 bow view showing flared bow wave & spray!
-    cam.target = b.pos_scale.xyz + simd_make_float3(0.0f, 5.0f, 2.0f);
-    cam.yaw = 0.52f;
-    cam.pitch = -0.22f;
-    cam.distance = 72.0f;
-    cam.rebuildMatrices();
-    runFrame(true, 1.0f / 60.0f, nullptr);
-    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bench_water_bow_closeup.png");
-
-    // Measure Particle Mode GPU frame time over 40 frames + Shot 4
-    cam.target = simd_make_float3(FLUME_CENTER_X, FLUME_WATER_Y + 4.0f, 130.0f);
-    cam.yaw = 0.68f;
-    cam.pitch = -0.34f;
-    cam.distance = 155.0f;
-    cam.rebuildMatrices();
-
+    // Shot 4: Particle mode fresh drop splash + FPS measurement
+    sim.dropBunny(84.0f, 0.0f, 0.0f, false);
     double partGpuSum = 0.0;
-    for (int f = 0; f < 40; f++) {
+    for (int f = 0; f < 36; f++) {
         double ms = 0.0;
         runFrame(false, 1.0f / 60.0f, &ms);
         partGpuSum += ms;
     }
-    double partAvgMs = partGpuSum / 40.0;
-    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bench_particles.png");
+    double partAvgMs = partGpuSum / 36.0;
+    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bunny_particles.png");
 
-    BoatState bEnd = sim.readBoatState();
-    printf("BENCH_RESULT particles=%u mesh_tris=%zu res=%ux%u\n",
-           sim.numParticles, mesh.size() / 3, W, H);
+    printf("BENCH_RESULT particles=%u bunny_tris=%zu res=%ux%u\n",
+           sim.numParticles, assets.vertices.size() / 3, W, H);
     printf("GPU_MS fluid=%.2f (%.1f FPS) particles=%.2f (%.1f FPS)\n",
            fluidAvgMs, 1000.0 / std::max(0.1, fluidAvgMs),
            partAvgMs,  1000.0 / std::max(0.1, partAvgMs));
-    printf("BOAT pos=(%.2f, %.2f, %.2f) vel=(%.2f, %.2f, %.2f) roll=%.1fdeg pitch=%.1fdeg yaw=%.1fdeg sub=%.2f prop_rad_s=%.1f thrust=%.2f wash_dU=%.2f\n",
-           bEnd.pos_scale.x, bEnd.pos_scale.y, bEnd.pos_scale.z,
-           bEnd.vel_throttle.x, bEnd.vel_throttle.y, bEnd.vel_throttle.z,
-           bEnd.metrics.y * 57.2958f, bEnd.metrics.z * 57.2958f, bEnd.metrics.w * 57.2958f,
-           bEnd.metrics.x, bEnd.vel_throttle.w, bEnd.rudder_ctrl.w, bEnd.extra.x);
+    printf("BUNNY impact_y=%.2f impact_sub=%.2f | bob_y=%.2f bob_sub=%.2f\n",
+           bImpact.pos_scale.y, bImpact.omega_pad.w,
+           bBob.pos_scale.y, bBob.omega_pad.w);
     return 0;
 }
-
-// =========================================================================
-// Interactive Native macOS 120Hz MTKView + Floating HUD Controls
-// =========================================================================
 
 @interface SimMTKView : MTKView
 @property (nonatomic, copy) void (^onMouseDrag)(float dx, float dy, BOOL isPan);
@@ -293,19 +265,16 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
     NSTextField* _hudLabel;
     NSButton* _fluidCheck;
-    NSButton* _followCheck;
     NSButton* _pauseBtn;
-    NSSlider* _throttleSlider;
-    NSSlider* _flowSlider;
-    NSSlider* _waveSlider;
+    NSSlider* _densitySlider;
+    NSSlider* _heightSlider;
     NSSlider* _slowSlider;
-    NSSlider* _rudderSlider;
     NSSlider* _radiusSlider;
 
     bool _fluidMode;
     bool _paused;
     float _particleRadius;
-    int _hullColorMode;
+    int _matMode;
     bool _keys[256];
 
     std::chrono::steady_clock::time_point _lastFrameTime;
@@ -316,26 +285,19 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     _device = MTLCreateSystemDefaultDevice();
-    if (!_device) {
-        fprintf(stderr, "Metal is not supported on this Mac.\n");
-        [NSApp terminate:nil];
-        return;
-    }
+    if (!_device) { [NSApp terminate:nil]; return; }
     id<MTLLibrary> library = loadShaderLibrary(_device);
-    if (!library) {
-        [NSApp terminate:nil];
-        return;
-    }
+    if (!library) { [NSApp terminate:nil]; return; }
 
     _queue = [_device newCommandQueue];
-    std::vector<BenchyVertex> mesh = buildBenchyMesh();
-    _sim = std::make_unique<MLSMPMSimulator>(_device, library);
-    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, mesh);
+    BunnyAssets assets = loadStanfordBunnyAssets(_device);
+    _sim = std::make_unique<MLSMPMSimulator>(_device, library, assets.sdfTexture);
+    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, assets.vertices);
 
     _fluidMode = true;
     _paused = false;
-    _particleRadius = 0.68f;
-    _hullColorMode = 0;
+    _particleRadius = 0.72f;
+    _matMode = 0;
     memset(_keys, 0, sizeof(_keys));
     _fpsFrames = 0;
     _displayedFps = 120.0f;
@@ -348,7 +310,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
                                                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
-    [_window setTitle:@"3DBenchy MLS-MPM River"];
+    [_window setTitle:@"Stanford Bunny Pool — MLS-MPM Metal"];
     [_window center];
 
     _mtkView = [[SimMTKView alloc] initWithFrame:frame device:_device];
@@ -359,20 +321,20 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _mtkView.delegate = self;
     _mtkView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    _camera.reset(simd_make_float3(FLUME_CENTER_X, FLUME_WATER_Y + 4.0f, 130.0f));
+    _camera.followBoat = false;
+    _camera.target = simd_make_float3(POOL_CENTER_X, POOL_WATER_Y + 2.0f, POOL_CENTER_Z);
+    _camera.yaw = 0.62f;
+    _camera.pitch = -0.44f;
+    _camera.distance = 225.0f;
     _camera.setAspect(1440.0f, 900.0f);
+    _camera.rebuildMatrices();
 
     __weak AppDelegate* weakSelf = self;
     _mtkView.onMouseDrag = ^(float dx, float dy, BOOL isPan) {
         AppDelegate* s = weakSelf;
         if (!s) return;
-        if (isPan) {
-            s->_camera.followBoat = false;
-            s->_followCheck.state = NSControlStateValueOff;
-            s->_camera.pan(dx, dy);
-        } else {
-            s->_camera.orbit(dx, dy);
-        }
+        if (isPan) s->_camera.pan(dx, dy);
+        else       s->_camera.orbit(dx, dy);
     };
     _mtkView.onScroll = ^(float delta) {
         AppDelegate* s = weakSelf;
@@ -385,23 +347,20 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         if (keyCode < 256) s->_keys[keyCode] = down;
         if (!down) return;
         NSString* c = [chars lowercaseString];
-        if ([c isEqualToString:@"f"]) {
+        if ([c isEqualToString:@" "]) {
+            s->_sim->dropBunny(s->_sim->dropHeight, 0.0f, 0.0f, true);
+        } else if ([c isEqualToString:@"f"]) {
             s->_fluidMode = !s->_fluidMode;
             s->_fluidCheck.state = s->_fluidMode ? NSControlStateValueOn : NSControlStateValueOff;
         } else if ([c isEqualToString:@"p"]) {
             s->_paused = !s->_paused;
             s->_pauseBtn.title = s->_paused ? @"Resume (P)" : @"Pause (P)";
-        } else if ([c isEqualToString:@" "]) {
-            s->_sim->triggerRogueWave();
-        } else if ([c isEqualToString:@"c"]) {
-            s->_camera.followBoat = !s->_camera.followBoat;
-            s->_followCheck.state = s->_camera.followBoat ? NSControlStateValueOn : NSControlStateValueOff;
         } else if ([c isEqualToString:@"r"]) {
-            s->_sim->reset(DEFAULT_PARTICLES);
+            s->_sim->resetPool(DEFAULT_PARTICLES);
         } else if ([c isEqualToString:@"h"]) {
-            s->_hullColorMode = (s->_hullColorMode + 1) % 3;
+            s->_matMode = (s->_matMode + 1) % 4;
         } else if ([c isEqualToString:@"m"]) {
-            s->_sim->timeScale = (s->_sim->timeScale > 0.35f) ? 0.20f : 1.0f;
+            s->_sim->timeScale = (s->_sim->timeScale > 0.35f) ? 0.18f : 1.0f;
             s->_slowSlider.floatValue = s->_sim->timeScale;
         } else if (keyCode == 53) {
             [NSApp terminate:nil];
@@ -416,8 +375,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 }
 
 - (void)buildHUD {
-    // Top-left compact telemetry pill
-    NSVisualEffectView* pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(14, 900 - 44, 460, 30)];
+    NSVisualEffectView* pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(14, 900 - 44, 380, 30)];
     pill.material = NSVisualEffectMaterialHUDWindow;
     pill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
     pill.state = NSVisualEffectStateActive;
@@ -425,15 +383,14 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     pill.layer.cornerRadius = 8.0;
     pill.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
 
-    _hudLabel = [NSTextField labelWithString:@"120 FPS · 1,650,000 particles"];
-    _hudLabel.frame = NSMakeRect(10, 6, 440, 18);
+    _hudLabel = [NSTextField labelWithString:@"120 FPS · 1.85M particles · Stanford Bunny"];
+    _hudLabel.frame = NSMakeRect(10, 6, 360, 18);
     _hudLabel.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
     _hudLabel.textColor = [NSColor colorWithRed:0.86 green:0.95 blue:0.98 alpha:1.0];
     [pill addSubview:_hudLabel];
     [_mtkView addSubview:pill];
 
-    // Top-right translucent control sidebar
-    CGFloat pw = 236.0, ph = 382.0;
+    CGFloat pw = 230.0, ph = 304.0;
     NSVisualEffectView* panel = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(1440 - pw - 14, 900 - ph - 14, pw, ph)];
     panel.material = NSVisualEffectMaterialHUDWindow;
     panel.blendingMode = NSVisualEffectBlendingModeWithinWindow;
@@ -443,36 +400,30 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     panel.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
 
     CGFloat y = ph - 32;
-    auto addCheck = [&](NSString* title, BOOL on, SEL action) -> NSButton* {
-        NSButton* b = [NSButton checkboxWithTitle:title target:self action:action];
-        b.frame = NSMakeRect(12, y, pw - 24, 20);
-        b.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-        [panel addSubview:b];
-        y -= 26;
-        return b;
-    };
-    auto addSlider = [&](NSString* label, float minV, float maxV, float curV, SEL action) -> NSSlider* {
+    _fluidCheck = [NSButton checkboxWithTitle:@"Fluid Water (F)" target:self action:@selector(onFluidToggle:)];
+    _fluidCheck.frame = NSMakeRect(12, y, pw - 24, 20);
+    _fluidCheck.state = NSControlStateValueOn;
+    [panel addSubview:_fluidCheck];
+    y -= 28;
+
+    auto addSlider = [&](NSString* label, float minV, float maxV, float curV) -> NSSlider* {
         NSTextField* lbl = [NSTextField labelWithString:label];
         lbl.frame = NSMakeRect(12, y, pw - 24, 14);
         lbl.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
         lbl.textColor = [NSColor colorWithWhite:0.90 alpha:1.0];
         [panel addSubview:lbl];
         y -= 20;
-        NSSlider* s = [NSSlider sliderWithValue:curV minValue:minV maxValue:maxV target:self action:action];
+        NSSlider* s = [NSSlider sliderWithValue:curV minValue:minV maxValue:maxV target:self action:@selector(onSliderChanged:)];
         s.frame = NSMakeRect(12, y, pw - 24, 18);
         [panel addSubview:s];
         y -= 22;
         return s;
     };
 
-    _fluidCheck  = addCheck(@"Fluid Water (F)", YES, @selector(onFluidToggle:));
-    _followCheck = addCheck(@"Follow Benchy (C)", YES, @selector(onFollowToggle:));
-    _throttleSlider = addSlider(@"Prop Throttle", 0.0f, 2.2f, _sim->throttleCmd, @selector(onSliderChanged:));
-    _flowSlider     = addSlider(@"River Flow", 0.3f, 2.4f, _sim->flowSpeed, @selector(onSliderChanged:));
-    _waveSlider     = addSlider(@"Wave Power", 0.0f, 1.8f, _sim->waveAmp, @selector(onSliderChanged:));
-    _slowSlider     = addSlider(@"Slow Mode (M)", 0.05f, 1.0f, _sim->timeScale, @selector(onSliderChanged:));
-    _rudderSlider   = addSlider(@"Rudder Steer", -0.45f, 0.45f, _sim->steerCmd, @selector(onSliderChanged:));
-    _radiusSlider   = addSlider(@"Particle Radius", 0.35f, 1.40f, _particleRadius, @selector(onSliderChanged:));
+    _densitySlider = addSlider(@"Bunny Density (Float <-> Sink)", 0.40f, 1.80f, _sim->bunnyDensity);
+    _heightSlider  = addSlider(@"Drop Height", 52.0f, 98.0f, _sim->dropHeight);
+    _slowSlider    = addSlider(@"Slow Mode (M)", 0.05f, 1.0f, _sim->timeScale);
+    _radiusSlider  = addSlider(@"Particle Radius", 0.35f, 1.35f, _particleRadius);
 
     auto addBtn = [&](NSString* title, CGFloat x, CGFloat w, SEL action) -> NSButton* {
         NSButton* b = [NSButton buttonWithTitle:title target:self action:action];
@@ -481,30 +432,30 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         [panel addSubview:b];
         return b;
     };
-    addBtn(@"Rogue Wave (Space)", 12, pw - 24, @selector(onRogueWave:));
+    addBtn(@"Drop Bunny (Space)", 12, pw - 24, @selector(onDropBunny:));
+    y -= 28;
+    addBtn(@"Material (H)", 12, pw - 24, @selector(onCycleMat:));
     y -= 28;
     _pauseBtn = addBtn(@"Pause (P)", 12, (pw - 30) * 0.5, @selector(onPauseToggle:));
-    addBtn(@"Reset (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onReset:));
+    addBtn(@"Reset Pool (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onResetPool:));
 
     [_mtkView addSubview:panel];
 }
 
 - (void)onFluidToggle:(NSButton*)sender { _fluidMode = (sender.state == NSControlStateValueOn); }
-- (void)onFollowToggle:(NSButton*)sender { _camera.followBoat = (sender.state == NSControlStateValueOn); }
-- (void)onRogueWave:(id)sender { _sim->triggerRogueWave(); }
-- (void)onReset:(id)sender { _sim->reset(DEFAULT_PARTICLES); }
+- (void)onDropBunny:(id)sender { _sim->dropBunny(_sim->dropHeight, 0.0f, 0.0f, true); }
+- (void)onCycleMat:(id)sender { _matMode = (_matMode + 1) % 4; }
+- (void)onResetPool:(id)sender { _sim->resetPool(DEFAULT_PARTICLES); }
 - (void)onPauseToggle:(NSButton*)sender {
     _paused = !_paused;
     _pauseBtn.title = _paused ? @"Resume (P)" : @"Pause (P)";
 }
 
 - (void)onSliderChanged:(id)sender {
-    _sim->throttleCmd = _throttleSlider.floatValue;
-    _sim->flowSpeed   = _flowSlider.floatValue;
-    _sim->waveAmp     = _waveSlider.floatValue;
-    _sim->timeScale   = _slowSlider.floatValue;
-    _sim->steerCmd    = _rudderSlider.floatValue;
-    _particleRadius   = _radiusSlider.floatValue;
+    _sim->bunnyDensity = _densitySlider.floatValue;
+    _sim->dropHeight   = _heightSlider.floatValue;
+    _sim->timeScale    = _slowSlider.floatValue;
+    _particleRadius    = _radiusSlider.floatValue;
 }
 
 - (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size {
@@ -519,26 +470,19 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     if (!drawable) return;
 
     auto now = std::chrono::steady_clock::now();
-    float dt = std::chrono::duration<float>(now - _lastFrameTime).count();
+    float dt = std::clamp(std::chrono::duration<float>(now - _lastFrameTime).count(), 0.001f, 0.05f);
     _lastFrameTime = now;
-    dt = std::clamp(dt, 0.001f, 0.05f);
 
-    // WASD/QE camera glide
     float fwd = (_keys[13] ? 1.0f : 0.0f) - (_keys[1] ? 1.0f : 0.0f);
     float rgt = (_keys[2]  ? 1.0f : 0.0f) - (_keys[0] ? 1.0f : 0.0f);
     float up  = (_keys[14] ? 1.0f : 0.0f) - (_keys[12] ? 1.0f : 0.0f);
     if (fwd != 0.0f || rgt != 0.0f || up != 0.0f) {
-        _camera.followBoat = false;
-        _followCheck.state = NSControlStateValueOff;
         _camera.moveWASD(fwd, rgt, up, dt);
     }
 
-    BoatState boat = _sim->readBoatState();
-    _camera.update(boat.pos_scale.xyz, dt);
-
     uint32_t w = (uint32_t)drawable.texture.width;
     uint32_t h = (uint32_t)drawable.texture.height;
-    RenderUniforms ru = makeRenderUniforms(_camera, *_sim, w, h, _particleRadius, _fluidMode, _hullColorMode);
+    RenderUniforms ru = makeRenderUniforms(_camera, *_sim, w, h, _particleRadius, _fluidMode, _matMode);
     _renderer->updateUniforms(ru);
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
@@ -556,7 +500,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     }
 
     _renderer->encodeRender(cb, view.currentRenderPassDescriptor, drawable.texture,
-                            _sim->boatBuffer(), _sim->numParticles, _fluidMode);
+                            _sim->bunnyBuffer(), _sim->numParticles, _fluidMode);
     [cb presentDrawable:drawable];
     [cb commit];
 
@@ -566,10 +510,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         _displayedFps = (float)_fpsFrames / fpsElapsed;
         _fpsFrames = 0;
         _fpsWindowStart = now;
-        float rpm = fabsf(boat.vel_throttle.w) * (60.0f / 6.2831853f) * 8.0f;
-        _hudLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS · %.2fM pts · Prop %.0f RPM · Roll %+.0f° Pitch %+.0f°",
-                                 _displayedFps, (float)_sim->numParticles * 1e-6f, rpm,
-                                 boat.metrics.y * 57.2958f, boat.metrics.z * 57.2958f];
+        _hudLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS · %.2fM particles · Stanford Bunny",
+                                 _displayedFps, (float)_sim->numParticles * 1e-6f];
     }
 }
 

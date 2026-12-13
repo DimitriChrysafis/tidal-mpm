@@ -7,7 +7,7 @@
 class FluidRenderer {
 public:
     FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPixelFormat colorFormat,
-                  const std::vector<BenchyVertex>& benchyVerts);
+                  const std::vector<MeshVertex>& bunnyVerts);
 
     void resize(uint32_t width, uint32_t height);
 
@@ -17,7 +17,7 @@ public:
     void encodeRender(id<MTLCommandBuffer> cmdBuf,
                       MTLRenderPassDescriptor* viewPassDesc,
                       id<MTLTexture> drawableTex,
-                      id<MTLBuffer> boatBuffer,
+                      id<MTLBuffer> bunnyBuffer,
                       uint32_t numParticles,
                       bool fluidMode);
 
@@ -38,8 +38,8 @@ private:
     id<MTLBuffer> coarseBuf_;
     id<MTLBuffer> visibleBuf_;
     id<MTLBuffer> drawArgsBuf_;
-    id<MTLBuffer> benchyVertBuf_;
-    uint32_t benchyVertCount_ = 0;
+    id<MTLBuffer> bunnyVertBuf_;
+    uint32_t bunnyVertCount_ = 0;
 
     // Compute pipelines
     id<MTLComputePipelineState> markPSO_;
@@ -52,7 +52,7 @@ private:
 
     // Render pipelines
     id<MTLRenderPipelineState> scenePSO_;
-    id<MTLRenderPipelineState> benchyPSO_;
+    id<MTLRenderPipelineState> bunnyPSO_;
     id<MTLRenderPipelineState> spherePSO_;
     id<MTLRenderPipelineState> fluidDepthPSO_;
     id<MTLRenderPipelineState> fluidThickPSO_;

@@ -1,5 +1,5 @@
 // =========================================================================
-// mpm_sort.metal — River Emission, Rotating-Slice Recycling, B6 Spatial Sort
+// mpm_sort.metal — Pool Basin Emission & B6 Spatial Sort
 // =========================================================================
 //
 // Buffer bindings:
@@ -10,7 +10,6 @@
 //   buffer(2): device half4*       c03_buf
 //   buffer(3): device half4*       c47_buf
 //   buffer(4): constant SimParams& params
-//   buffer(5): constant BoatState& boat
 //
 // emit_histogram (dispatch: ceil(particle_count / 256) x 256):
 //   buffer(0): device float4*      pos_buf
@@ -19,7 +18,6 @@
 //   buffer(3): device half4*       c47_buf
 //   buffer(4): device atomic_uint* b6_counts       [NUM_B6]
 //   buffer(5): constant SimParams& params
-//   buffer(6): constant BoatState& boat
 //
 // histogram (dispatch: ceil(particle_count / 256) x 256):
 //   buffer(0): device const float4* pos_buf
@@ -85,32 +83,22 @@ inline uint b6_index(int3 b) {
     return uint((b.x * B6_Y + b.y) * B6_Z + b.z);
 }
 
-inline BoatState effective_spawn_boat(constant BoatState& boat) {
-    BoatState b = boat;
-    if (b.pos_scale.w < 1.0f || dot(b.quat, b.quat) < 0.5f) {
-        b.pos_scale = float4(FLUME_CENTER_X, FLUME_WATER_Y, 132.0f, BENCHY_LENGTH);
-        b.quat      = float4(0.0f, 0.0f, 0.0f, 1.0f);
-    }
-    return b;
-}
-
-inline float3 emit_or_recycle_particle(
+inline float3 emit_or_guard_particle(
     uint p,
     device float4* pos_buf,
     device half4* vel_buf,
     device half4* c03_buf,
     device half4* c47_buf,
-    constant SimParams& params,
-    constant BoatState& boat
+    constant SimParams& params
 ) {
-    // Initial fill for newly added particles [old_count, particle_count)
+    // Initial calm pool fill for newly added particles [old_count, particle_count)
     if (p >= params.old_count) {
         uint count = max(params.particle_count - params.old_count, 1u);
         uint idx   = p - params.old_count;
 
-        const float min_x = 25.0f, max_x = 143.0f;
-        const float min_y = 11.0f, max_y = 29.5f;
-        const float min_z = 20.0f, max_z = 230.0f;
+        const float min_x = POOL_MIN_X + 0.8f, max_x = POOL_MAX_X - 0.8f;
+        const float min_y = POOL_FLOOR_Y + 0.8f, max_y = POOL_WATER_Y - 0.4f;
+        const float min_z = POOL_MIN_Z + 0.8f, max_z = POOL_MAX_Z - 0.8f;
         const float sx = max_x - min_x;
         const float sy = max_y - min_y;
         const float sz = max_z - min_z;
@@ -131,22 +119,8 @@ inline float3 emit_or_recycle_particle(
             min_z + (float(iz) + 0.15f + 0.70f * jitter.z) * (sz / float(nz))
         );
 
-        if (params.boat_enabled > 0.5f) {
-            BoatState sb = effective_spawn_boat(boat);
-            for (uint attempt = 0u; attempt < 6u; attempt++) {
-                if (benchy_sdf_world(pos, sb) >= 0.75f) break;
-                float3 r = hash3_u01(p + attempt * 7919u, params.frame_index + 101u + attempt);
-                pos = float3(
-                    mix(min_x, max_x, r.x),
-                    mix(min_y, max_y, r.y),
-                    mix(min_z, max_z, r.z)
-                );
-            }
-        }
-
-        float v_flow = params.flow_speed;
-        pos_buf[p] = float4(pos, abs(v_flow));
-        vel_buf[p] = half4(half(0.0f), half(0.0f), half(-v_flow), half(0.0f));
+        pos_buf[p] = float4(pos, 0.0f);
+        vel_buf[p] = half4(0.0h);
         c03_buf[p] = half4(0.0h);
         c47_buf[p] = half4(0.0h);
         return pos;
@@ -155,28 +129,19 @@ inline float3 emit_or_recycle_particle(
     float4 cur = pos_buf[p];
     float3 pos = cur.xyz;
 
-    uint stride = max(params.slice_stride, 1u);
-    bool in_slice = (stride <= 1u) || ((p % stride) == (params.frame_index % stride));
     bool invalid = !isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z) ||
                    pos.x < 4.0f || pos.x > float(GRID_X - 4) ||
                    pos.y < 4.0f || pos.y > float(GRID_Y - 4) ||
                    pos.z < 4.0f || pos.z > float(GRID_Z - 4);
-    bool exited = (pos.z < FLUME_MIN_Z + 3.0f) || (pos.y < FLUME_FLOOR_Y - 4.0f);
-
-    if (invalid || (in_slice && exited)) {
+    if (invalid) {
         float3 r = hash3_u01(p, params.frame_index);
-        float paddle_z = wave_paddle_z(params);
-        float z_hi = min(FLUME_MAX_Z - 6.0f, paddle_z - 2.0f);
-        float z_lo = max(FLUME_CENTER_Z + 40.0f, z_hi - 8.0f);
-
         pos = float3(
-            mix(25.0f, 143.0f, r.x),
-            mix(11.5f, 29.5f, r.y),
-            mix(z_lo, z_hi, r.z)
+            mix(POOL_MIN_X + 2.0f, POOL_MAX_X - 2.0f, r.x),
+            mix(POOL_FLOOR_Y + 2.0f, POOL_WATER_Y - 2.0f, r.y),
+            mix(POOL_MIN_Z + 2.0f, POOL_MAX_Z - 2.0f, r.z)
         );
-        float v_flow = params.flow_speed;
-        pos_buf[p] = float4(pos, abs(v_flow));
-        vel_buf[p] = half4(half(0.0f), half(0.0f), half(-v_flow), half(0.0f));
+        pos_buf[p] = float4(pos, 0.0f);
+        vel_buf[p] = half4(0.0h);
         c03_buf[p] = half4(0.0h);
         c47_buf[p] = half4(0.0h);
     }
@@ -190,11 +155,10 @@ kernel void emit_particles(
     device half4* c03_buf      [[buffer(2)]],
     device half4* c47_buf      [[buffer(3)]],
     constant SimParams& params [[buffer(4)]],
-    constant BoatState& boat   [[buffer(5)]],
     uint p                     [[thread_position_in_grid]]
 ) {
     if (p >= params.particle_count) return;
-    (void)emit_or_recycle_particle(p, pos_buf, vel_buf, c03_buf, c47_buf, params, boat);
+    (void)emit_or_guard_particle(p, pos_buf, vel_buf, c03_buf, c47_buf, params);
 }
 
 kernel void emit_histogram(
@@ -204,7 +168,6 @@ kernel void emit_histogram(
     device half4* c47_buf          [[buffer(3)]],
     device atomic_uint* b6_counts  [[buffer(4)]],
     constant SimParams& params     [[buffer(5)]],
-    constant BoatState& boat       [[buffer(6)]],
     uint p                         [[thread_position_in_grid]],
     uint lid                       [[thread_index_in_threadgroup]]
 ) {
@@ -218,7 +181,7 @@ kernel void emit_histogram(
     bool valid = (p < params.particle_count);
     int3 b3 = int3(0);
     if (valid) {
-        float3 pos = emit_or_recycle_particle(p, pos_buf, vel_buf, c03_buf, c47_buf, params, boat);
+        float3 pos = emit_or_guard_particle(p, pos_buf, vel_buf, c03_buf, c47_buf, params);
         b3 = b6_coord(pos);
     }
 

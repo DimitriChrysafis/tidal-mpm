@@ -18,7 +18,23 @@ static id<MTLComputePipelineState> makeSimPSO(id<MTLDevice> dev, id<MTLLibrary> 
     return pso;
 }
 
-MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library) {
+static simd_float4 quatFromAxisAngle(simd_float3 axis, float rad) {
+    simd_float3 a = simd_normalize(axis);
+    float s = std::sin(rad * 0.5f);
+    return simd_make_float4(a.x * s, a.y * s, a.z * s, std::cos(rad * 0.5f));
+}
+
+static simd_float4 quatMulCPU(simd_float4 a, simd_float4 b) {
+    return simd_make_float4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, id<MTLTexture> bunnySdfTex)
+    : bunnySdfTex_(bunnySdfTex) {
     for (int i = 0; i < 2; i++) {
         posBufs_[i] = [device newBufferWithLength:(size_t)MAX_PARTICLES * 16 options:MTLResourceStorageModePrivate];
         velBufs_[i] = [device newBufferWithLength:(size_t)MAX_PARTICLES * 8  options:MTLResourceStorageModePrivate];
@@ -50,11 +66,10 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library) {
     }
 
     simParamsBuf_ = [device newBufferWithLength:sizeof(SimParams) options:MTLResourceStorageModeShared];
-    boatBuf_      = [device newBufferWithLength:sizeof(BoatState) options:MTLResourceStorageModeShared];
+    bunnyBuf_     = [device newBufferWithLength:sizeof(BunnyState) options:MTLResourceStorageModeShared];
 
     emitParticlesPSO_ = makeSimPSO(device, library, @"emit_particles");
     emitHistPSO_      = makeSimPSO(device, library, @"emit_histogram");
-    histPSO_          = makeSimPSO(device, library, @"histogram");
     scanBlocksPSO_    = makeSimPSO(device, library, @"scan_blocks");
     scanGroupsPSO_    = makeSimPSO(device, library, @"scan_groups");
     finalizeBinsPSO_  = makeSimPSO(device, library, @"finalize_bins");
@@ -67,48 +82,60 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library) {
     updateGridPSO_    = makeSimPSO(device, library, @"update_grid");
     g2pSub0PSO_       = makeSimPSO(device, library, @"g2p_sub0");
     g2pSub1PSO_       = makeSimPSO(device, library, @"g2p_sub1");
-    updateBoatPSO_    = makeSimPSO(device, library, @"update_boat");
+    updateBunnyPSO_   = makeSimPSO(device, library, @"update_bunny");
 
-    reset(DEFAULT_PARTICLES);
+    resetPool(DEFAULT_PARTICLES);
 }
 
-void MLSMPMSimulator::reset(uint32_t newTarget) {
+void MLSMPMSimulator::dropBunny(float heightY, float xOffset, float zOffset, bool randomTilt) {
+    dropCounter_++;
+    float yaw = 0.55f;
+    float tiltX = 0.14f;
+    float tiltZ = -0.10f;
+    float spinY = 0.08f;
+    if (randomTilt && dropCounter_ > 1) {
+        float k = (float)dropCounter_;
+        yaw   = std::fmod(k * 1.6180339f * 6.2831853f, 6.2831853f);
+        tiltX = std::sin(k * 2.3f) * 0.35f;
+        tiltZ = std::cos(k * 1.9f) * 0.35f;
+        spinY = std::sin(k * 3.1f) * 0.25f;
+    }
+
+    simd_float4 qy = quatFromAxisAngle(simd_make_float3(0.0f, 1.0f, 0.0f), yaw);
+    simd_float4 qx = quatFromAxisAngle(simd_make_float3(1.0f, 0.0f, 0.0f), tiltX);
+    simd_float4 qz = quatFromAxisAngle(simd_make_float3(0.0f, 0.0f, 1.0f), tiltZ);
+    simd_float4 q  = simd_normalize(quatMulCPU(qy, quatMulCPU(qx, qz)));
+
+    float px = std::clamp(POOL_CENTER_X + xOffset, POOL_MIN_X + 26.0f, POOL_MAX_X - 26.0f);
+    float pz = std::clamp(POOL_CENTER_Z + zOffset, POOL_MIN_Z + 26.0f, POOL_MAX_Z - 26.0f);
+    float py = std::clamp(heightY, POOL_WATER_Y + 14.0f, (float)GRID_Y - 16.0f);
+
+    BunnyState b = {};
+    b.pos_scale   = simd_make_float4(px, py, pz, BUNNY_SIZE);
+    b.quat        = q;
+    b.vel_density = simd_make_float4(0.0f, -0.6f, 0.0f, bunnyDensity);
+    b.omega_pad   = simd_make_float4(tiltZ * 0.25f, spinY, -tiltX * 0.25f, 0.0f);
+    b.metrics     = simd_make_float4(POOL_WATER_Y, 0.6f, 0.0f, 0.0f);
+    memcpy(bunnyBuf_.contents, &b, sizeof(b));
+}
+
+void MLSMPMSimulator::resetPool(uint32_t newTarget) {
     targetParticles = std::clamp(newTarget, 100000u, (uint32_t)MAX_PARTICLES);
     numParticles = 0;
     bufIdx_ = 0;
     frameIndex_ = 0;
     framesSinceSort_ = 0;
+    dropCounter_ = 0;
     simTime = 0.0f;
-    rogueWave = 0.0f;
     needsFullClear_ = true;
     sortPending_ = true;
-
-    BoatState b = {};
-    b.pos_scale    = simd_make_float4(FLUME_CENTER_X, FLUME_WATER_Y - 1.0f, 130.0f, BENCHY_LENGTH);
-    b.quat         = simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f);
-    b.vel_throttle = simd_make_float4(0.0f, 0.0f, 0.0f, 12.0f);
-    b.omega_prop   = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    b.rudder_ctrl  = simd_make_float4(0.0f, 0.0f, 130.0f, 0.35f);
-    b.metrics      = simd_make_float4(0.5f, 0.0f, 0.0f, 0.0f);
-    b.probe_avg    = simd_make_float4(0.0f, 0.0f, -flowSpeed, FLUME_WATER_Y);
-    b.extra        = simd_make_float4(1.4f, 0.0f, 0.0f, 0.0f);
-    memcpy(boatBuf_.contents, &b, sizeof(b));
+    dropBunny(dropHeight, 0.0f, 0.0f, false);
 }
 
-void MLSMPMSimulator::triggerRogueWave() {
-    rogueWave = 1.0f;
-}
-
-BoatState MLSMPMSimulator::readBoatState() const {
-    BoatState b;
-    memcpy(&b, boatBuf_.contents, sizeof(b));
+BunnyState MLSMPMSimulator::readBunnyState() const {
+    BunnyState b;
+    memcpy(&b, bunnyBuf_.contents, sizeof(b));
     return b;
-}
-
-float MLSMPMSimulator::currentPaddleZ() const {
-    float baseWave = waveAmp * 4.5f * std::sin(simTime * waveFreq);
-    float rogue = rogueWave * 9.5f * std::sin(rogueWave * 3.14159265f);
-    return FLUME_MAX_Z - 4.0f - baseWave - rogue;
 }
 
 void MLSMPMSimulator::step(
@@ -122,16 +149,10 @@ void MLSMPMSimulator::step(
     simTime += std::min(deltaTime, 0.05f) * ts;
     frameIndex_++;
 
-    if (rogueWave > 0.0f) {
-        rogueWave = std::max(0.0f, rogueWave - std::min(deltaTime, 0.05f) * 0.55f * ts);
-    }
-
     uint32_t oldCount = numParticles;
     uint32_t newCount = targetParticles;
     numParticles = newCount;
-    if (newCount != oldCount) {
-        sortPending_ = true;
-    }
+    if (newCount != oldCount) sortPending_ = true;
 
     bool doSort = sortPending_ || (framesSinceSort_ >= sortInterval_);
 
@@ -140,24 +161,15 @@ void MLSMPMSimulator::step(
     params.old_count      = oldCount;
     params.frame_index    = frameIndex_;
     params.slice_stride   = (oldCount == newCount) ? 8u : 1u;
-    params.max_recycle    = 0u;
     params.num_b6         = NUM_B6;
     params.num_b6_groups  = NUM_B6_GROUPS;
     params.sim_dt         = simDt;
     params.time_scale     = ts;
     params.sim_time       = simTime;
-    params.flow_speed     = flowSpeed;
-    params.wave_amp       = waveAmp;
-    params.wave_freq      = waveFreq;
-    params.rogue_wave     = rogueWave;
-    params.throttle_cmd   = throttleCmd;
-    params.steer_cmd      = steerCmd;
-    params.slope_sin      = 0.0f;
-    params.slope_cos      = 1.0f;
-    params.boat_enabled   = boatEnabled ? 1.0f : 0.0f;
+    params.bunny_density  = bunnyDensity;
+    params.bunny_enabled  = bunnyEnabled ? 1.0f : 0.0f;
     memcpy(simParamsBuf_.contents, &params, sizeof(params));
 
-    // --- Single batched MTLBlitCommandEncoder before the serial mega compute pass ---
     {
         id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
         if (needsFullClear_) {
@@ -168,18 +180,14 @@ void MLSMPMSimulator::step(
             [blit fillBuffer:indirectBufs_[1] range:NSMakeRange(0, 4) value:0];
             needsFullClear_ = false;
         }
-        if (onBeforeCompute) {
-            onBeforeCompute(blit, newCount);
-        }
+        if (onBeforeCompute) onBeforeCompute(blit, newCount);
         [blit endEncoding];
     }
 
-    // --- Single Serial Mega MTLComputeCommandEncoder: emit+sort -> 2 substeps -> 6-DOF boat -> Hi-Z cull ---
     id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     uint32_t partGroups256 = (newCount + 255u) / 256u;
 
     if (doSort) {
-        // 1. Fused emit/recycle + B6 histogram
         [enc setComputePipelineState:emitHistPSO_];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
         [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
@@ -187,10 +195,8 @@ void MLSMPMSimulator::step(
         [enc setBuffer:c47Bufs_[bufIdx_] offset:0 atIndex:3];
         [enc setBuffer:b6CountsBuf_ offset:0 atIndex:4];
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:5];
-        [enc setBuffer:boatBuf_ offset:0 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(partGroups256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        // 2. Race-free 2-level SIMD prefix scan over B6 bins
         [enc setComputePipelineState:scanBlocksPSO_];
         [enc setBuffer:b6CountsBuf_ offset:0 atIndex:0];
         [enc setBuffer:b6OffsetsBuf_ offset:0 atIndex:1];
@@ -203,7 +209,6 @@ void MLSMPMSimulator::step(
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        // 3. Heavy-first finalize_bins + reset b6_counts to 0 + emit b6_indirect
         [enc setComputePipelineState:finalizeBinsPSO_];
         [enc setBuffer:b6CountsBuf_ offset:0 atIndex:0];
         [enc setBuffer:b6OffsetsBuf_ offset:0 atIndex:1];
@@ -215,7 +220,6 @@ void MLSMPMSimulator::step(
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(NUM_B6_GROUPS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        // 4. Coalesced 40B SoA scatter into ping-pong dst
         uint32_t dstIdx = bufIdx_ ^ 1u;
         [enc setComputePipelineState:scatterPSO_];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
@@ -240,24 +244,20 @@ void MLSMPMSimulator::step(
         [enc setBuffer:c03Bufs_[bufIdx_] offset:0 atIndex:2];
         [enc setBuffer:c47Bufs_[bufIdx_] offset:0 atIndex:3];
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:4];
-        [enc setBuffer:boatBuf_ offset:0 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(partGroups256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         framesSinceSort_++;
     }
 
-    // --- 2 MLS-MPM Substeps per frame ---
     for (int sub = 0; sub < 2; sub++) {
         id<MTLBuffer> prevInd = indirectBufs_[sub ^ 1];
         id<MTLBuffer> currInd = indirectBufs_[sub];
 
-        // Clear previously active 8x8x8 grid blocks
         [enc setComputePipelineState:clearGridPSO_];
         [enc setBuffer:cellBuf_ offset:0 atIndex:0];
         [enc setBuffer:activeBlocksBuf_ offset:0 atIndex:1];
         [enc setBuffer:dirtyBuf_ offset:0 atIndex:2];
         [enc dispatchThreadgroupsWithIndirectBuffer:prevInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
 
-        // P2G Pass 1: Mass scatter + flush-time active block marking
         bool useSub0 = (sub == 0 && doSort);
         [enc setComputePipelineState:(useSub0 ? p2g1Sub0PSO_ : p2g1Sub1PSO_)];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
@@ -269,7 +269,6 @@ void MLSMPMSimulator::step(
         [enc setBuffer:currInd offset:0 atIndex:6];
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        // P2G Pass 2: EOS stress + momentum scatter + reset prevInd
         [enc setComputePipelineState:(useSub0 ? p2g2Sub0PSO_ : p2g2Sub1PSO_)];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
         [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
@@ -282,15 +281,14 @@ void MLSMPMSimulator::step(
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:8];
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        // Update Grid: gravity, river current, wave-maker paddle, Benchy hull coupling, prop wash jet
         [enc setComputePipelineState:updateGridPSO_];
         [enc setBuffer:cellBuf_ offset:0 atIndex:0];
         [enc setBuffer:activeBlocksBuf_ offset:0 atIndex:1];
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:2];
-        [enc setBuffer:boatBuf_ offset:0 atIndex:3];
+        [enc setBuffer:bunnyBuf_ offset:0 atIndex:3];
+        [enc setTexture:bunnySdfTex_ atIndex:0];
         [enc dispatchThreadgroupsWithIndirectBuffer:currInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
 
-        // G2P: SoA 600-tile gather, Benchy hull particle push-out, native half4 store
         [enc setComputePipelineState:(useSub0 ? g2pSub0PSO_ : g2pSub1PSO_)];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
         [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
@@ -300,23 +298,20 @@ void MLSMPMSimulator::step(
         [enc setBuffer:activeB6Buf_ offset:0 atIndex:5];
         [enc setBuffer:cellBuf_ offset:0 atIndex:6];
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:7];
-        [enc setBuffer:boatBuf_ offset:0 atIndex:8];
+        [enc setBuffer:bunnyBuf_ offset:0 atIndex:8];
+        [enc setTexture:bunnySdfTex_ atIndex:0];
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
-    // --- 6-DOF 3DBenchy Hydrodynamics (1 SIMD-group = 32 threads, reads updated bulk grid) ---
-    if (boatEnabled) {
-        [enc setComputePipelineState:updateBoatPSO_];
-        [enc setBuffer:boatBuf_ offset:0 atIndex:0];
+    if (bunnyEnabled) {
+        [enc setComputePipelineState:updateBunnyPSO_];
+        [enc setBuffer:bunnyBuf_ offset:0 atIndex:0];
         [enc setBuffer:cellBuf_ offset:0 atIndex:1];
         [enc setBuffer:simParamsBuf_ offset:0 atIndex:2];
+        [enc setTexture:bunnySdfTex_ atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
 
-    // --- Append Hi-Z sphere occlusion culling inside the same serial compute encoder ---
-    if (onAfterCompute) {
-        onAfterCompute(enc, posBufs_[bufIdx_], newCount);
-    }
-
+    if (onAfterCompute) onAfterCompute(enc, posBufs_[bufIdx_], newCount);
     [enc endEncoding];
 }
