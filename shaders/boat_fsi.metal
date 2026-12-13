@@ -200,10 +200,10 @@ kernel void update_boat(
     float  last_surf_y   = boat.probe_avg.w;
 
     const float g_boat    = 0.34f;
-    const float B_max     = 3.10f * g_boat;
-    const float draft_ref = 0.18f * L;
+    const float B_max     = 3.80f * g_boat;
+    const float draft_ref = 0.16f * L;
     // Body inertia: X=pitch, Y=yaw, Z=roll
-    const float3 I_body   = float3(155.0f, 185.0f, 68.0f);
+    const float3 I_body   = float3(150.0f, 185.0f, 68.0f);
 
     for (int sub = 0; sub < 2; sub++) {
         float3 x_b = quat_rotate(q, float3(1.0f, 0.0f, 0.0f));
@@ -229,11 +229,14 @@ kernel void update_boat(
             WaterSample ws = sample_water_column(p_sample, cells);
             float surf_y = ws.found ? ws.surf_y : FLUME_FLOOR_Y;
             float depth  = max(0.0f, surf_y - p_world.y);
-            float sub_i  = ws.found ? clamp(depth / draft_ref, 0.0f, 1.35f) : 0.0f;
-            float wet_i  = clamp(sub_i, 0.0f, 1.0f);
+            // Uncapped progressive reserve buoyancy: flared bow & topsides push strongly back to the surface
+            float sub_lin = ws.found ? (depth / draft_ref) : 0.0f;
+            float sub_i   = clamp(sub_lin + 0.55f * max(0.0f, sub_lin - 0.65f) * max(0.0f, sub_lin - 0.65f), 0.0f, 3.6f);
+            float wet_i   = clamp(sub_lin, 0.0f, 1.0f);
 
-            // Archimedes buoyancy
-            float3 f_buoy = float3(0.0f, probe.weight * B_max * sub_i, 0.0f);
+            // Extra bow-flare reserve buoyancy so the bow rises cleanly over waves instead of nose-diving
+            float bow_boost = (probe.p_norm.z > 0.20f) ? (1.0f + 1.35f * clamp((probe.p_norm.z - 0.20f) / 0.25f, 0.0f, 1.0f)) : 1.0f;
+            float3 f_buoy = float3(0.0f, probe.weight * B_max * sub_i * bow_boost, 0.0f);
 
             // Anisotropic linear + quadratic hydrodynamic drag (stronger keel lateral drag)
             float3 v_p   = vel + cross(omega_world, r_world);
@@ -245,9 +248,15 @@ kernel void update_boat(
 
             float c_scale = wet_i * probe.weight;
             float f_lat   = c_scale * (1.85f * v_lat  + 0.75f * v_lat  * abs(v_lat));
-            float f_vert  = c_scale * (1.45f * v_vert + 0.55f * v_vert * abs(v_vert));
-            float f_long  = c_scale * (0.42f * v_long + 0.18f * v_long * abs(v_long));
+            float f_vert  = c_scale * (1.55f * v_vert + 0.55f * v_vert * abs(v_vert));
+            float f_long  = c_scale * (0.36f * v_long + 0.14f * v_long * abs(v_long));
             float3 f_drag = x_b * f_lat + y_b * f_vert + z_b * f_long;
+
+            // Hydrodynamic bow planing lift when fast river current / waves hit the forward hull
+            if (probe.p_norm.z > 0.10f && ws.found && wet_i > 0.05f) {
+                float inflow = max(0.0f, -v_long);
+                f_buoy.y += probe.weight * wet_i * (0.28f * inflow + 0.14f * inflow * inflow);
+            }
 
             f_probe   = f_buoy + f_drag;
             tau_probe = cross(r_world, f_probe);
@@ -273,9 +282,25 @@ kernel void update_boat(
             // Gravity
             F_total.y -= g_boat;
 
+            // Active unsinkable free-surface buoyancy restore (holds canonical waterline: keel & prop submerged, deck & bow dry!)
+            float target_float_y = surf_y_avg - 0.025f * L;
+            float sink_depth = target_float_y - pos.y;
+            if (sink_depth > 0.0f) {
+                F_total.y += sink_depth * 0.38f + sink_depth * sink_depth * 0.05f - min(vel.y, 0.0f) * 0.50f;
+            }
+            // Extra bow-tip anti-submersion lift so waves lift the bow instead of flooding over the front tip
+            float3 bow_tip_r = quat_rotate(q, (float3(0.0f, 0.12f, 0.46f) - BENCHY_CG_OFFSET_NORM) * L);
+            float bow_tip_y = pos.y + bow_tip_r.y;
+            float bow_under = (surf_y_avg + 0.035f * L) - bow_tip_y;
+            if (bow_under > 0.0f) {
+                float3 f_bow_save = float3(0.0f, bow_under * 0.32f, 0.0f);
+                F_total += f_bow_save * 0.40f;
+                T_total += cross(bow_tip_r, f_bow_save);
+            }
+
             // Gentle metacentric righting guard (lively waves, never capsizes upside-down)
             float3 righting_axis = cross(y_b, float3(0.0f, 1.0f, 0.0f));
-            float righting_k = 32.0f + 48.0f * max(0.0f, 0.60f - y_b.y);
+            float righting_k = 36.0f + 56.0f * max(0.0f, 0.65f - y_b.y);
             T_total += righting_axis * righting_k;
 
             // Automatic rudder PD heading controller pointing Benchy upstream (+Z) + steer_cmd
@@ -298,12 +323,15 @@ kernel void update_boat(
             float base_thrust = 0.22f * params.flow_speed + 0.08f * params.flow_speed * params.flow_speed;
             z_int = clamp(z_int + z_err * h * 0.015f, -0.45f, 0.45f);
             float sk_cmd = clamp(base_thrust + 0.014f * z_err - 0.16f * vel.z + z_int, 0.0f, 1.25f);
-            float prop_wet = smoothstep01(sub_frac / 0.18f);
+            float3 prop_r_world = quat_rotate(q, (BENCHY_PROP_HUB_NORM - BENCHY_CG_OFFSET_NORM) * L);
+            float prop_sub = (surf_y_avg + 0.04f * L) - (pos.y + prop_r_world.y);
+            float prop_wet = smoothstep01(prop_sub / (0.12f * L));
             thrust = sk_cmd * clamp(params.throttle_cmd, 0.0f, 2.5f) * prop_wet;
 
-            F_total += z_b * thrust;
-            float3 prop_r_world = quat_rotate(q, (BENCHY_PROP_HUB_NORM - BENCHY_CG_OFFSET_NORM) * L);
-            T_total += cross(prop_r_world, z_b * (thrust * 0.25f));
+            // Keep propeller thrust level/slightly upward so high throttle never drives the bow underwater
+            float3 thrust_dir = normalize(float3(z_b.x, max(z_b.y, 0.02f), z_b.z));
+            F_total += thrust_dir * thrust;
+            T_total += cross(prop_r_world, thrust_dir * (thrust * 0.25f));
 
             // Propeller spin-up, rotation angle, and wake wash speed dU for update_grid
             float target_omega_p = sqrt(max(thrust, 0.0f) / 0.18f) * 18.0f;
