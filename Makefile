@@ -1,0 +1,40 @@
+CXX := xcrun clang++
+METAL := xcrun metal
+METALLIB := xcrun metallib
+
+CXXFLAGS := -std=c++20 -ObjC++ -O3 -ffast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Isrc
+LDFLAGS := -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore -framework Foundation -framework ImageIO -framework UniformTypeIdentifiers
+METALFLAGS := -std=metal3.1 -O3 -ffast-math -Isrc
+
+SRCS := src/main.mm src/camera.mm src/benchy_mesh.mm src/simulator.mm src/renderer.mm
+OBJS := $(patsubst src/%.mm,build/%.o,$(SRCS))
+
+SHADERS := shaders/mpm_sort.metal shaders/mpm_p2g.metal shaders/mpm_grid_g2p.metal \
+           shaders/boat_fsi.metal shaders/render_scene.metal shaders/render_particles.metal \
+           shaders/render_ssfr.metal
+AIRS := $(patsubst shaders/%.metal,build/%.air,$(SHADERS))
+
+.PHONY: all clean run
+
+all: build/mls-npm build/shaders.metallib
+
+build:
+	mkdir -p build
+
+build/%.o: src/%.mm src/shared_types.h | build
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+build/mls-npm: $(OBJS)
+	$(CXX) $(CXXFLAGS) $(OBJS) $(LDFLAGS) -o $@
+
+build/%.air: shaders/%.metal shaders/common.metal src/shared_types.h | build
+	$(METAL) $(METALFLAGS) -c $< -o $@
+
+build/shaders.metallib: $(AIRS)
+	$(METALLIB) $(AIRS) -o $@
+
+run: all
+	./build/mls-npm
+
+clean:
+	rm -rf build
