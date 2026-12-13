@@ -1,0 +1,7 @@
+build/
+*.air
+*.metallib
+*.o
+.DS_Store
+mls-npm
+*.app/
