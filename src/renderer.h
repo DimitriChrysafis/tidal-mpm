@@ -19,7 +19,8 @@ public:
                       id<MTLTexture> drawableTex,
                       id<MTLBuffer> bunnyBuffer,
                       uint32_t numParticles,
-                      bool fluidMode);
+                      bool fluidMode,
+                      bool drawBunny);
 
     void updateUniforms(const RenderUniforms& u);
 
@@ -49,6 +50,8 @@ private:
     id<MTLComputePipelineState> smoothV2PSO_;
     id<MTLComputePipelineState> smoothH1PSO_;
     id<MTLComputePipelineState> smoothV1PSO_;
+    id<MTLComputePipelineState> thickBlurHPSO_;
+    id<MTLComputePipelineState> thickBlurVPSO_;
 
     // Render pipelines
     id<MTLRenderPipelineState> scenePSO_;
@@ -70,4 +73,5 @@ private:
     id<MTLTexture> fluidDepthB_ = nil;
     id<MTLTexture> fluidZTex_ = nil;
     id<MTLTexture> thickTex_ = nil;
+    id<MTLTexture> thickTexB_ = nil;
 };

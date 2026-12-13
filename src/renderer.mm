@@ -46,6 +46,8 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
     smoothV2PSO_    = makeComputePSO(device, library, @"ssfr_smooth_v2");
     smoothH1PSO_    = makeComputePSO(device, library, @"ssfr_smooth_h1");
     smoothV1PSO_    = makeComputePSO(device, library, @"ssfr_smooth_v1");
+    thickBlurHPSO_  = makeComputePSO(device, library, @"ssfr_thick_blur_h");
+    thickBlurVPSO_  = makeComputePSO(device, library, @"ssfr_thick_blur_v");
 
     // Depth stencil states
     MTLDepthStencilDescriptor* dsd = [[MTLDepthStencilDescriptor alloc] init];
@@ -156,7 +158,8 @@ void FluidRenderer::allocateTargets(uint32_t w, uint32_t h) {
     fluidDepthA_ = makeTex(MTLPixelFormatRG32Float, texW_, texH_, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     fluidDepthB_ = makeTex(MTLPixelFormatRG32Float, texW_, texH_, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     fluidZTex_   = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, MTLTextureUsageRenderTarget);
-    thickTex_    = makeTex(MTLPixelFormatR16Float, hw, hh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    thickTex_    = makeTex(MTLPixelFormatR16Float, hw, hh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    thickTexB_   = makeTex(MTLPixelFormatR16Float, hw, hh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
 }
 
 void FluidRenderer::resize(uint32_t width, uint32_t height) {
@@ -216,7 +219,8 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
                                  id<MTLTexture> drawableTex,
                                  id<MTLBuffer> bunnyBuffer,
                                  uint32_t numParticles,
-                                 bool fluidMode) {
+                                 bool fluidMode,
+                                 bool drawBunny) {
     uint32_t dw = (uint32_t)drawableTex.width;
     uint32_t dh = (uint32_t)drawableTex.height;
     resize(dw, dh);
@@ -240,7 +244,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentBuffer:uniformBuf_ offset:0 atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        if (bunnyVertCount_ > 0) {
+        if (drawBunny && bunnyVertCount_ > 0) {
             [enc setRenderPipelineState:bunnyPSO_];
             [enc setDepthStencilState:depthLessWrite_];
             [enc setCullMode:MTLCullModeBack];
@@ -284,7 +288,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentBuffer:uniformBuf_ offset:0 atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        if (bunnyVertCount_ > 0) {
+        if (drawBunny && bunnyVertCount_ > 0) {
             [enc setRenderPipelineState:bunnyPSO_];
             [enc setDepthStencilState:depthLessWrite_];
             [enc setCullMode:MTLCullModeBack];
@@ -368,6 +372,19 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [cenc setTexture:fluidDepthB_ atIndex:0];
         [cenc setTexture:fluidDepthA_ atIndex:1];
         [cenc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        // Half-res separable Gaussian thickness blur (eliminates per-particle overlap mottling)
+        MTLSize hgrid = MTLSizeMake((std::max(1u, texW_ >> 1) + 15u) / 16u,
+                                    (std::max(1u, texH_ >> 1) + 15u) / 16u, 1);
+        [cenc setComputePipelineState:thickBlurHPSO_];
+        [cenc setTexture:thickTex_ atIndex:0];
+        [cenc setTexture:thickTexB_ atIndex:1];
+        [cenc dispatchThreadgroups:hgrid threadsPerThreadgroup:tg];
+
+        [cenc setComputePipelineState:thickBlurVPSO_];
+        [cenc setTexture:thickTexB_ atIndex:0];
+        [cenc setTexture:thickTex_ atIndex:1];
+        [cenc dispatchThreadgroups:hgrid threadsPerThreadgroup:tg];
 
         [cenc endEncoding];
     }

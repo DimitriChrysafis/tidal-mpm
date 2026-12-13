@@ -3,7 +3,7 @@
 using namespace metal;
 
 inline float fluid_splat_radius(constant RenderUniforms& u) {
-    return max(0.76f, u.half_size * 1.44f);
+    return max(0.78f, u.half_size * 1.48f);
 }
 
 inline float linearize_depth(float hw_depth, constant RenderUniforms& u) {
@@ -22,7 +22,7 @@ inline float fast_gauss(float x) {
 }
 
 // =========================================================================
-// 1. Fluid Surface Depth + Speed Splat (rg32float, clipped by BG boat+flume)
+// 1. Fluid Surface Depth + Speed Splat (rg32float, clipped by BG scene)
 // =========================================================================
 
 struct FluidDepthVsOut {
@@ -107,7 +107,7 @@ vertex ThickVsOut vs_fluid_thick(
     };
     VisibleInstance inst = visible[iid];
     float2 c = corners[vid];
-    float r = fluid_splat_radius(u) * 1.25f;
+    float r = fluid_splat_radius(u) * 1.28f;
     ThickVsOut out;
     out.clip_pos = u.proj * float4(inst.view_position + float3(c * r, 0.0f), 1.0f);
     out.uv = c;
@@ -132,11 +132,11 @@ fragment float fs_fluid_thick(
     if (hw_depth >= bg_depth_tex.read(bg_pix)) discard_fragment();
 
     float f = 1.0f - r2;
-    return f * f * r * 0.48f;
+    return f * f * r * 0.46f;
 }
 
 // =========================================================================
-// 3. Fast Native Metal Compute Narrow-Range Depth + Speed Filter (16x16)
+// 3. Cinema-Smooth Native Metal Compute Narrow-Range Depth Filter (16x16)
 //    Runs H2 -> V2 -> H1 -> V1 with 1-tap early out on empty background pixels
 // =========================================================================
 
@@ -161,14 +161,14 @@ inline void narrow_range_compute(
     int2 pix = int2(gid);
     int2 max_p = int2(dims) - 1;
     float r_world = fluid_splat_radius(u);
-    float px_r = clamp(u.proj[1][1] * r_world / (d0 * u.texel_size.y * 2.0f), 1.0f, 18.0f);
+    float px_r = clamp(u.proj[1][1] * r_world / (d0 * u.texel_size.y * 2.0f), 1.0f, 20.0f);
 
-    int stride = coarse ? clamp(int(round(px_r * 0.45f)), 1, 5) : 1;
-    int taps   = coarse ? 4 : 3;
-    float thr  = r_world * (coarse ? 2.75f : 2.35f);
-    float sig  = r_world * (coarse ? 1.32f : 1.08f);
+    int stride = coarse ? clamp(int(round(px_r * 0.50f)), 1, 6) : 1;
+    int taps   = coarse ? 5 : 4;
+    float thr  = r_world * (coarse ? 2.95f : 2.50f);
+    float sig  = r_world * (coarse ? 1.48f : 1.20f);
     float inv_2sr2 = 0.5f / (sig * sig);
-    float inv_2ss2 = 0.5f / (float(taps * taps) * 0.36f);
+    float inv_2ss2 = 0.5f / (float(taps * taps) * 0.40f);
 
     float sum_d = d0;
     float sum_s = c.y;
@@ -235,9 +235,55 @@ kernel void ssfr_smooth_v1(
     uint2 gid [[thread_position_in_grid]]
 ) { narrow_range_compute(gid, int2(0, 1), false, src, dst, u); }
 
+// Fast separable Gaussian blur on half-res thickness texture (eliminates particle-overlap mottling!)
+inline void thick_blur_compute(
+    uint2 gid,
+    int2 dir,
+    texture2d<float, access::read> src_tex,
+    texture2d<float, access::write> dst_tex
+) {
+    uint2 dims = uint2(src_tex.get_width(), src_tex.get_height());
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+
+    float c = src_tex.read(gid).r;
+    if (c <= 1e-4f) {
+        // Still allow gentle 1-tap bleed check? No, keep silhouettes razor crisp!
+        dst_tex.write(float4(0.0f), gid);
+        return;
+    }
+
+    int2 pix = int2(gid);
+    int2 max_p = int2(dims) - 1;
+    constexpr float weights[6] = { 1.0f, 0.92f, 0.72f, 0.48f, 0.27f, 0.13f };
+    float sum_v = c;
+    float sum_w = 1.0f;
+    for (int i = 1; i <= 5; i++) {
+        int2 off = dir * (i * 2);
+        float w = weights[i];
+        float vp = src_tex.read(uint2(clamp(pix + off, int2(0), max_p))).r;
+        if (vp > 1e-4f) { sum_v += vp * w; sum_w += w; }
+        float vn = src_tex.read(uint2(clamp(pix - off, int2(0), max_p))).r;
+        if (vn > 1e-4f) { sum_v += vn * w; sum_w += w; }
+    }
+    dst_tex.write(float4(sum_v / sum_w, 0.0f, 0.0f, 0.0f), gid);
+}
+
+kernel void ssfr_thick_blur_h(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) { thick_blur_compute(gid, int2(1, 0), src, dst); }
+
+kernel void ssfr_thick_blur_v(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) { thick_blur_compute(gid, int2(0, 1), src, dst); }
+
 // =========================================================================
-// 4. Photorealistic Water Composite (Refraction, Caustics, Beer-Lambert,
-//    Submerged Benchy Hull & Spinning Propeller Visibility, Bow/Prop Foam)
+// 4. Photorealistic Cinema Water Composite
+//    High-Contrast Studio Softbox HDRI + Crystal Glass Refraction & Dispersion
+//    + Physical Beer-Lambert Absorption + Sunlit Caustics + Natural Foam
 // =========================================================================
 
 struct SsfrVsOut {
@@ -284,16 +330,15 @@ inline float foam_streaks(float2 p) {
     return streak * 0.62f + fine * 0.38f;
 }
 
-// Subtle calm-pool capillary micro-ripples (gentle radial shimmer, zero unidirectional river drift!)
 inline float3 capillary_ripple_grad(float3 wp, float t) {
     float2 p = wp.xz;
     float2 k1 = float2(0.32f,  0.44f);
     float2 k2 = float2(-0.62f, 0.50f);
     float2 k3 = float2(0.88f, -0.76f);
 
-    float2 g = k1 * (cos(dot(p, k1) + t * 1.4f) * 0.35f)
-             + k2 * (cos(dot(p, k2) - t * 2.1f) * 0.24f)
-             + k3 * (cos(dot(p, k3) + t * 2.8f) * 0.16f);
+    float2 g = k1 * (cos(dot(p, k1) + t * 1.3f) * 0.32f)
+             + k2 * (cos(dot(p, k2) - t * 2.0f) * 0.22f)
+             + k3 * (cos(dot(p, k3) + t * 2.7f) * 0.14f);
     return float3(g.x, 0.0f, g.y);
 }
 
@@ -306,19 +351,51 @@ inline float water_caustics(float3 bg_wp, float t) {
     float w2 = sin(p2.x * 1.42f + cos(p2.y * 1.32f - t * 1.4f))
              * cos(p2.y * 1.18f + sin(p2.x * 1.22f + t * 1.2f));
     float ridge = 1.0f - fabs(w1 + w2) * 0.60f;
-    return pow(clamp(ridge, 0.0f, 1.0f), 5.2f);
+    return pow(clamp(ridge, 0.0f, 1.0f), 5.4f);
 }
 
-inline float3 water_studio_sky(float3 rd, float3 sun_dir) {
-    float t = clamp(rd.y * 0.5f + 0.5f, 0.0f, 1.0f);
-    float3 horizon = float3(0.94f, 0.97f, 1.00f);
-    float3 zenith  = float3(0.46f, 0.67f, 0.90f);
-    float3 nadir   = float3(0.70f, 0.78f, 0.86f);
-    float3 col = (t > 0.5f) ? mix(horizon, zenith, (t - 0.5f) * 2.0f)
-                            : mix(nadir, horizon, t * 2.0f);
+// High-contrast Cinema Studio Softbox + Architectural Skylight HDRI reflection environment
+inline float3 water_studio_env(float3 rd, float3 sun_dir) {
+    // Rich sky dome with realistic horizon contrast band (creates unmistakable liquid-glass reflections)
+    float up = clamp(rd.y, 0.0f, 1.0f);
+    float3 sky_horiz = float3(0.88f, 0.94f, 0.99f);
+    float3 sky_zen   = float3(0.32f, 0.56f, 0.84f);
+    float3 sky_col   = mix(sky_horiz, sky_zen, pow(up, 0.62f));
+
+    // Architectural horizon shadow band just around rd.y ~ [-0.14, +0.06]
+    float horiz_band = exp(-pow((rd.y + 0.03f) * 8.5f, 2.0f));
+    float3 arch_dark = float3(0.24f, 0.34f, 0.44f);
+    float3 env = mix(sky_col, arch_dark, horiz_band * 0.52f);
+
+    // Lower hemisphere studio floor / pool reflection bounce
+    if (rd.y < 0.0f) {
+        float down = clamp(-rd.y, 0.0f, 1.0f);
+        float3 floor_bounce = mix(float3(0.30f, 0.44f, 0.54f), float3(0.62f, 0.72f, 0.80f), pow(down, 0.7f));
+        env = mix(env, floor_bounce, smoothstep(0.0f, 0.22f, down));
+    }
+
+    // Crisp overhead architectural skylight softbox panels (studio glossy liquid highlights!)
+    if (rd.y > 0.22f) {
+        float2 sky_uv = rd.xz / max(rd.y, 0.25f);
+        float p1 = smoothstep(0.42f, 0.30f, fabs(sky_uv.x - 0.58f)) * smoothstep(0.85f, 0.70f, fabs(sky_uv.y));
+        float p2 = smoothstep(0.42f, 0.30f, fabs(sky_uv.x + 0.62f)) * smoothstep(0.85f, 0.70f, fabs(sky_uv.y));
+        float panel = max(p1, p2) * smoothstep(0.22f, 0.45f, rd.y);
+        env += float3(1.18f, 1.22f, 1.26f) * (panel * 0.58f);
+    }
+
+    // Bright crisp sun disk + warm atmospheric aureole
     float s = max(dot(rd, sun_dir), 0.0f);
-    col += float3(1.0f, 0.98f, 0.92f) * (pow(s, 22.0f) * 0.32f + pow(s, 180.0f) * 0.95f);
-    return col;
+    env += float3(1.0f, 0.97f, 0.90f) * (pow(s, 24.0f) * 0.32f + pow(s, 260.0f) * 1.95f);
+    return env;
+}
+
+inline float3 aces_filmic(float3 x) {
+    const float a = 2.51f;
+    const float b = 0.03f;
+    const float c = 2.43f;
+    const float d = 0.59f;
+    const float e = 0.14f;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
 }
 
 fragment float4 fs_ssfr_composite(
@@ -343,6 +420,9 @@ fragment float4 fs_ssfr_composite(
         return float4(bg_unrefracted, 1.0f);
     }
 
+    int demo_id = int(round(u.render_flags.z));
+    bool crystal_air = (demo_id == int(DEMO_SPHERE_COLLISION));
+
     float2 texel = u.texel_size;
     float r_world = fluid_splat_radius(u);
     float speed_smooth = ds.y;
@@ -352,11 +432,11 @@ fragment float4 fs_ssfr_composite(
     float geo_depth = max(0.0f, d_bg - d0);
 
     float thick_raw = thick_tex.sample(lin_samp, in.uv, level(0.0f)).r;
-    float eff_depth = min(geo_depth, max(thick_raw * 3.4f, 0.25f));
+    float eff_depth = min(geo_depth, max(thick_raw * 3.3f, 0.22f));
 
     // Silhouette-safe normal reconstruction
     float3 vp0 = view_pos_from_depth(in.uv, d0, u);
-    float thr_n = r_world * 2.4f;
+    float thr_n = r_world * 2.5f;
 
     float d_r = fluid_tex.read(uint2(min(ipix + int2(1, 0), max_p))).x;
     float d_l = fluid_tex.read(uint2(max(ipix - int2(1, 0), int2(0)))).x;
@@ -385,7 +465,7 @@ fragment float4 fs_ssfr_composite(
     n_view = (n_len > 1e-6f) ? (n_view / n_len) : float3(0.0f, 0.0f, 1.0f);
     if (n_view.z < 0.0f) n_view = -n_view;
 
-    // 2-pixel Laplacian for breaking wave crests & bow splash crowns
+    // 2-pixel Laplacian for breaking crests & splash filaments
     float d_r2 = fluid_tex.read(uint2(min(ipix + int2(2, 0), max_p))).x;
     float d_l2 = fluid_tex.read(uint2(max(ipix - int2(2, 0), int2(0)))).x;
     float d_d2 = fluid_tex.read(uint2(min(ipix + int2(0, 2), max_p))).x;
@@ -402,7 +482,9 @@ fragment float4 fs_ssfr_composite(
     float t = u.camera_pos_time.w;
 
     float3 n_world = normalize((u.inv_view * float4(n_view, 0.0f)).xyz);
-    float ripple_amp = (0.010f + 0.045f * clamp(speed_smooth, 0.0f, 1.0f)) * smoothstep(0.12f, 1.4f, eff_depth);
+    // Subtle capillary micro-ripples on active pool water; smooth optical glass on airborne colliding spheres
+    float ripple_base = crystal_air ? 0.004f : 0.009f;
+    float ripple_amp = (ripple_base + 0.036f * clamp(speed_smooth, 0.0f, 1.0f)) * smoothstep(0.18f, 1.6f, eff_depth);
     n_world = normalize(n_world + capillary_ripple_grad(world_pos, t) * ripple_amp);
     float3 n_view_rip = normalize((u.view * float4(n_world, 0.0f)).xyz);
 
@@ -414,8 +496,9 @@ fragment float4 fs_ssfr_composite(
     float3 sun_dir = normalize(float3(base_sun.x * ca - base_sun.z * sa, base_sun.y, base_sun.x * sa + base_sun.z * ca));
     float3 fill_dir = normalize(float3(-0.62f * ca + 0.64f * sa, 0.45f, -0.62f * sa - 0.64f * ca));
 
-    // Foreground-guarded refraction with subtle optical dispersion
-    float refr_amp = clamp(eff_depth * 0.0026f, 0.0012f, 0.026f);
+    // Foreground-guarded refraction with physical optical chromatic dispersion (R/G/B IOR split)
+    float refr_scale = crystal_air ? 0.0058f : 0.0028f;
+    float refr_amp = clamp(eff_depth * refr_scale, 0.0016f, crystal_air ? 0.056f : 0.028f);
     float2 refr_off = n_view_rip.xy * float2(-refr_amp, refr_amp);
     float2 refr_uv = clamp(in.uv + refr_off, texel, float2(1.0f) - texel);
     uint2 refr_pix = uint2(clamp(int2(refr_uv * float2(dims)), int2(0), max_p));
@@ -425,14 +508,15 @@ fragment float4 fs_ssfr_composite(
     float final_bg_d = d_bg;
     float final_bg_hw = bg_hw;
     float3 bg_col;
-    if (refr_bg_d < d0 - 0.5f) {
+    if (refr_bg_d < d0 + 0.15f) {
         refr_uv = in.uv;
         bg_col = bg_unrefracted;
     } else {
         final_bg_d = refr_bg_d;
         final_bg_hw = refr_bg_hw;
-        float2 uv_r = clamp(in.uv + refr_off * 1.07f, texel, float2(1.0f) - texel);
-        float2 uv_b = clamp(in.uv + refr_off * 0.93f, texel, float2(1.0f) - texel);
+        float disp = crystal_air ? 0.10f : 0.07f;
+        float2 uv_r = clamp(in.uv + refr_off * (1.0f + disp), texel, float2(1.0f) - texel);
+        float2 uv_b = clamp(in.uv + refr_off * (1.0f - disp), texel, float2(1.0f) - texel);
         bg_col = float3(
             bg_color_tex.sample(lin_samp, uv_r, level(0.0f)).r,
             bg_color_tex.sample(lin_samp, refr_uv, level(0.0f)).g,
@@ -440,76 +524,84 @@ fragment float4 fs_ssfr_composite(
         );
     }
 
-    // Animated sunlit underwater caustics on basin floor & submerged Benchy hull/propeller
+    // Animated sunlit underwater caustics on pool floor & submerged Stanford Bunny / pillars
     float refr_geo_depth = max(0.0f, final_bg_d - d0);
-    if (final_bg_hw < 0.9992f && refr_geo_depth < 42.0f && refr_geo_depth > 0.12f) {
+    if (final_bg_hw < 0.9992f && refr_geo_depth < 46.0f && refr_geo_depth > 0.14f) {
         float3 bg_vp = view_pos_from_depth(refr_uv, final_bg_d, u);
         float3 bg_wp = (u.inv_view * float4(bg_vp, 1.0f)).xyz;
         float caust = water_caustics(bg_wp, t);
-        float depth_fade = smoothstep(0.12f, 1.6f, refr_geo_depth) * exp(-refr_geo_depth * 0.042f);
+        float depth_fade = smoothstep(0.14f, 1.8f, refr_geo_depth) * exp(-refr_geo_depth * 0.038f);
         float sun_fac = clamp(n_world.y * 0.65f + 0.35f, 0.0f, 1.0f);
-        bg_col += float3(0.82f, 0.97f, 1.00f) * (caust * depth_fade * sun_fac * 0.58f * light_int);
+        bg_col += float3(0.86f, 0.98f, 1.00f) * (caust * depth_fade * sun_fac * 0.54f * light_int);
     }
 
-    // Crystal-clear swimming-pool turquoise Beer-Lambert absorption
-    float3 sigma_a = float3(0.125f, 0.028f, 0.012f);
-    float3 trans = exp(-eff_depth * sigma_a * 0.46f);
+    // Physical Beer-Lambert optical absorption (pure crystal spring water in air; luminous sapphire-aqua in deep pool)
+    float3 sigma_a = crystal_air ? float3(0.044f, 0.013f, 0.006f) : float3(0.115f, 0.025f, 0.011f);
+    float abs_scale = crystal_air ? 0.22f : 0.44f;
+    float3 trans = exp(-eff_depth * sigma_a * abs_scale);
 
     float ndl_sun = max(dot(n_world, sun_dir), 0.0f);
     float ndl_fill = max(dot(n_world, fill_dir), 0.0f);
-    float3 scatter_col = float3(0.03f, 0.35f, 0.49f) * (0.48f + 0.52f * ndl_sun + 0.20f * ndl_fill) * light_int;
+    float3 deep_tint = crystal_air ? float3(0.05f, 0.24f, 0.36f) : float3(0.025f, 0.30f, 0.44f);
+    float3 scatter_col = deep_tint * (0.42f + 0.54f * ndl_sun + 0.22f * ndl_fill) * light_int;
 
-    float thin_crest = exp(-eff_depth * 0.18f) * (1.0f - exp(-eff_depth * 1.15f));
-    float back_light = pow(clamp(dot(-v_world, sun_dir) * 0.5f + 0.5f, 0.0f, 1.0f), 2.2f);
-    float crest_boost = clamp(curvature * 2.2f + speed_smooth * 0.45f, 0.0f, 1.3f);
-    float3 sss = float3(0.08f, 0.72f, 0.80f)
-               * (thin_crest * (0.34f + 0.66f * back_light) * (0.44f + 0.56f * crest_boost))
-               * (0.55f + 0.70f * rim_glow)
+    // Subtle physical sunlit subsurface scattering ONLY on thick backlit wave crests (never cyan-glowing spray!)
+    float thin_crest = exp(-eff_depth * 0.18f) * smoothstep(0.55f, 2.8f, eff_depth);
+    float back_light = pow(clamp(dot(-v_world, sun_dir) * 0.5f + 0.5f, 0.0f, 1.0f), 3.4f);
+    float3 sss = float3(0.05f, 0.42f, 0.52f)
+               * (thin_crest * (0.12f + 0.88f * back_light) * (0.45f + 0.55f * clamp(curvature * 1.6f, 0.0f, 1.0f)))
+               * (crystal_air ? 0.22f : (0.32f + 0.30f * rim_glow))
                * light_int;
 
-    float3 body_col = bg_col * trans + scatter_col * (1.0f - trans) + sss;
-
-    // Exact Schlick Fresnel + studio sky reflection + crisp sun glints
+    // Optical internal-reflection rim contrast on crystal water silhouettes
     float ndv = clamp(dot(n_world, v_world), 0.001f, 1.0f);
-    float fresnel = 0.02f + 0.98f * pow(1.0f - ndv, 5.0f);
-    float3 env_col = water_studio_sky(reflect(-v_world, n_world), sun_dir) * (0.86f + 0.14f * light_int);
+    float glass_rim = pow(1.0f - ndv, 2.6f);
+    float3 body_col = bg_col * trans * mix(1.0f, 0.76f, glass_rim * (crystal_air ? 0.85f : 0.35f))
+                    + scatter_col * (1.0f - trans)
+                    + sss;
+
+    // Exact Schlick Fresnel (IOR 1.333 -> F0 = 0.0204) + Studio Softbox HDRI reflection + crisp sun glints
+    float fresnel = 0.0204f + 0.9796f * pow(1.0f - ndv, 5.0f);
+    float3 refl_dir = reflect(-v_world, n_world);
+    float3 env_col = water_studio_env(refl_dir, sun_dir) * (0.86f + 0.14f * light_int);
 
     float3 half_sun = normalize(sun_dir + v_world);
     float ndh = max(dot(n_world, half_sun), 0.0f);
-    float spec_sharp = pow(ndh, 480.0f) * 4.8f;
-    float spec_broad = pow(ndh, 52.0f) * 0.26f;
+    float spec_sharp = pow(ndh, 640.0f) * 6.5f;
+    float spec_broad = pow(ndh, 68.0f) * 0.24f;
     float3 half_fill = normalize(fill_dir + v_world);
-    float spec_fill = pow(max(dot(n_world, half_fill), 0.0f), 72.0f) * 0.16f * (0.4f + 0.6f * rim_glow);
+    float spec_fill = pow(max(dot(n_world, half_fill), 0.0f), 96.0f) * 0.18f;
 
     float3 spec_col = float3(1.0f, 0.99f, 0.96f) * (spec_sharp + spec_broad) * light_int
-                    + float3(0.76f, 0.90f, 1.0f) * spec_fill * light_int;
+                    + float3(0.84f, 0.93f, 1.0f) * spec_fill * light_int;
 
-    float3 water_col = mix(body_col, env_col, clamp(fresnel * 0.92f, 0.02f, 0.94f)) + spec_col;
+    float3 water_col = mix(body_col, env_col, clamp(fresnel * 0.94f, 0.02f, 0.95f)) + spec_col;
 
-    // Selective splash-crown & aerated whitewater foam
-    float crest_cue = smoothstep(0.24f, 0.70f, curvature);
-    float splash_cue = smoothstep(0.52f, 0.95f, speed_smooth);
-    float spray_cue = smoothstep(0.45f, 0.88f, speed_smooth) * (1.0f - smoothstep(0.35f, 2.2f, eff_depth));
-    float foam_energy = clamp(crest_cue * 0.72f + splash_cue * 0.68f + spray_cue * 0.60f, 0.0f, 1.0f);
+    // Natural white-silver aerated foam ONLY on violent breaking crests & fast collision spray
+    float crest_cue  = smoothstep(0.28f, 0.76f, curvature);
+    float splash_cue = smoothstep(crystal_air ? 0.66f : 0.56f, 0.98f, speed_smooth);
+    float spray_cue  = smoothstep(0.55f, 0.92f, speed_smooth) * (1.0f - smoothstep(0.30f, 1.8f, eff_depth));
+    float foam_energy = clamp(crest_cue * 0.65f + splash_cue * 0.62f + spray_cue * 0.55f, 0.0f, 1.0f);
 
-    if (foam_energy > 0.08f) {
-        float2 f_uv = world_pos.xz * 0.30f + float2(world_pos.y * 0.22f, -t * 1.2f);
+    if (foam_energy > 0.10f) {
+        float2 f_uv = world_pos.xz * 0.34f + float2(world_pos.y * 0.26f, -t * 1.1f);
         float f_tex = foam_streaks(f_uv);
-        float soft_froth = smoothstep(0.60f - foam_energy * 0.42f, 0.85f - foam_energy * 0.26f, f_tex)
-                         * smoothstep(0.08f, 0.36f, foam_energy);
-        float white_core = smoothstep(0.72f - foam_energy * 0.36f, 0.91f - foam_energy * 0.20f, f_tex)
-                         * smoothstep(0.30f, 0.80f, foam_energy);
-        float foam_lit = (0.64f + 0.32f * ndl_sun + 0.14f * ndl_fill) * (0.76f + 0.24f * light_int);
-        float3 foam_col = mix(float3(0.80f, 0.95f, 0.99f), float3(0.98f, 0.99f, 1.00f), white_core) * foam_lit;
-        float foam_alpha = clamp(soft_froth * 0.44f + white_core * 0.42f, 0.0f, 0.78f);
+        float soft_froth = smoothstep(0.62f - foam_energy * 0.40f, 0.86f - foam_energy * 0.24f, f_tex)
+                         * smoothstep(0.10f, 0.38f, foam_energy);
+        float white_core = smoothstep(0.74f - foam_energy * 0.34f, 0.92f - foam_energy * 0.18f, f_tex)
+                         * smoothstep(0.34f, 0.82f, foam_energy);
+        float foam_lit = (0.68f + 0.30f * ndl_sun + 0.14f * ndl_fill) * (0.78f + 0.22f * light_int);
+        float3 foam_col = mix(float3(0.88f, 0.93f, 0.96f), float3(0.99f, 0.995f, 1.00f), white_core) * foam_lit;
+        float foam_alpha = clamp(soft_froth * 0.38f + white_core * 0.42f, 0.0f, 0.76f);
         water_col = mix(water_col, foam_col, foam_alpha);
     }
 
+    // Soft highlight compression preserving sparkling sun glints without flat clipping
     float peak = max(water_col.r, max(water_col.g, water_col.b));
-    if (peak > 0.92f) {
-        water_col *= (0.92f + (peak - 0.92f) / (1.0f + (peak - 0.92f) * 0.62f)) / peak;
+    if (peak > 0.94f) {
+        water_col *= (0.94f + (peak - 0.94f) / (1.0f + (peak - 0.94f) * 0.68f)) / peak;
     }
 
-    float edge_alpha = smoothstep(0.0f, 0.20f, eff_depth);
+    float edge_alpha = smoothstep(0.0f, 0.18f, eff_depth);
     return float4(mix(bg_unrefracted, water_col, edge_alpha), 1.0f);
 }
