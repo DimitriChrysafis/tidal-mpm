@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include "shared_types.h"
+#include "common.metal"
 using namespace metal;
 
 constant int   TILE_GRID   = 1024;
@@ -49,6 +50,7 @@ kernel void mark_spheres(
     constant RenderUniforms& u [[buffer(1)]],
     constant CullParams& cp [[buffer(2)]],
     device atomic_uint* cover [[buffer(3)]],
+    device const uchar* vis_flag [[buffer(7)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= cp.particle_count) return;
@@ -57,7 +59,10 @@ kernel void mark_spheres(
     bool rev = (fabs(v02) >= 0.15f) ? (v02 > 0.0f) : (u.view[2][2] > 0.0f);
     uint pid = rev ? (cp.particle_count - 1u - gid) : gid;
 
-    float radius = u.half_size;
+    // Temporal visible-set pruning: skip ~93.75% of occluded interior particles (rotating 1/16 refresh)
+    if (cp.mark_all == 0u && vis_flag[pid] == 0u && ((pid + cp.frame_index) & 15u) != 0u) return;
+
+    float radius = (u.render_flags.x > 0.5f) ? (max(0.80f, u.half_size * 1.50f) * 0.92f) : u.half_size;
     float3 pos = particles[pid].xyz;
     float3 view_pos = (u.view * float4(pos, 1.0f)).xyz;
     float d = -view_pos.z;
@@ -149,6 +154,7 @@ kernel void prepare_spheres(
     device VisibleInstance* visible [[buffer(4)]],
     device atomic_uint* draw_args [[buffer(5)]],
     device const uint* coarse [[buffer(6)]],
+    device uchar* vis_flag [[buffer(7)]],
     uint gid [[thread_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]]
@@ -160,15 +166,19 @@ kernel void prepare_spheres(
     bool is_visible = in_range;
     float3 view_pos = float3(0.0f);
     float speed = 0.0f;
+    float foam  = 0.0f;
+    uint pid = 0u;
 
     if (in_range) {
         float v02 = u.view[0][2];
         bool rev = (fabs(v02) >= 0.15f) ? (v02 > 0.0f) : (u.view[2][2] > 0.0f);
-        uint pid = rev ? (cp.particle_count - 1u - gid) : gid;
+        pid = rev ? (cp.particle_count - 1u - gid) : gid;
 
         float4 ps = particles[pid];
-        speed = ps.w;
-        float radius = u.half_size;
+        float2 sf = unpack_speed_foam(ps.w);
+        speed = sf.x;
+        foam  = sf.y;
+        float radius = (u.render_flags.x > 0.5f) ? max(0.80f, u.half_size * 1.50f) : u.half_size;
         view_pos = (u.view * float4(ps.xyz, 1.0f)).xyz;
         float d = -view_pos.z;
 
@@ -246,6 +256,7 @@ kernel void prepare_spheres(
         } else if (d <= -radius) {
             is_visible = false;
         }
+        vis_flag[pid] = is_visible ? 1u : 0u;
     }
 
     // Native Apple9 SIMD-group prefix compaction (128 threads = 4 SIMD-groups)
@@ -267,85 +278,116 @@ kernel void prepare_spheres(
         sg_totals[2] = t0 + t1;
         sg_totals[3] = t0 + t1 + t2;
         uint wg_n = t0 + t1 + t2 + t3;
-        wg_base = (wg_n > 0u) ? atomic_fetch_add_explicit(&draw_args[1], wg_n, memory_order_relaxed) : 0u;
+        wg_base = (wg_n > 0u) ? atomic_fetch_add_explicit(&draw_args[0], wg_n, memory_order_relaxed) : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (is_visible) {
         uint slot = wg_base + sg_totals[simd_id] + lane_off;
         float norm_spd = clamp((speed - 0.35f) * 0.42f, 0.0f, 1.0f);
-        float3 col = speed_to_color(norm_spd);
-        visible[slot] = VisibleInstance{ view_pos, pack_unorm8x4(float4(col, clamp(speed * 0.36f, 0.0f, 1.0f))) };
+        float3 col = speed_to_color(max(norm_spd, foam * 0.85f));
+        float energy_a = (u.render_flags.x > 0.5f)
+                       ? clamp(max(foam, speed * 0.16f), 0.0f, 1.0f)
+                       : clamp(max(foam * 0.85f, speed * 0.36f), 0.0f, 1.0f);
+        visible[slot] = VisibleInstance{ view_pos, pack_unorm8x4(float4(col, energy_a)) };
     }
 }
 
 // =========================================================================
-// 4. Crisp Velocity-Colored Sphere Billboard Renderer (Particle Mode)
+// 4. Sky-Lit PBR Point-Sprite Conservative-Depth Droplet Renderer (Particle Mode)
 // =========================================================================
 
 struct SphereVsOut {
     float4 clip_pos [[position]];
-    float2 uv;
-    float view_z [[flat]];
-    float3 color [[flat]];
-    float rim_scale [[flat]];
+    float  psize    [[point_size]];
+    float2 cpx      [[flat]];
+    float  inv_rpx  [[flat]];
+    float3 view_pos [[flat]];
+    float3 color    [[flat]];
+    float  energy   [[flat]];
 };
 
 struct SphereFsOut {
     float4 color [[color(0)]];
-    float depth [[depth(any)]];
+    float  depth [[depth(greater)]];
 };
-
-constant float3 LIGHT1_SCALED = float3(0.46188022f,  0.46188022f,  0.46188022f);
-constant float3 LIGHT2_SCALED = float3(-0.16329932f, 0.32659863f, -0.16329932f);
-constant float3 LIGHT3_SCALED = float3(0.0f,        -0.26832816f,  0.13416408f);
 
 vertex SphereVsOut vs_sphere(
     uint vid [[vertex_id]],
-    uint iid [[instance_id]],
     device const VisibleInstance* visible [[buffer(0)]],
     constant RenderUniforms& u [[buffer(1)]]
 ) {
-    constexpr float2 corners[4] = {
-        float2( 1.0f, -1.0f),
-        float2( 1.0f,  1.0f),
-        float2(-1.0f, -1.0f),
-        float2(-1.0f,  1.0f),
-    };
-    VisibleInstance inst = visible[iid];
-    float2 c = corners[vid];
+    VisibleInstance inst = visible[vid];
+    float r = u.half_size;
+    float zc = inst.view_position.z;
+    float zf = min(zc + r, -0.30f);
+    float2 vp = 1.0f / u.texel_size;
+    float rpx = r * u.proj[1][1] / max(-zc, 0.30f) * 0.5f * vp.y;
+    float4 cc = u.proj * float4(inst.view_position, 1.0f);
     float4 color_rim = unpack_unorm8x4(inst.packed_color_rim);
+
     SphereVsOut out;
-    out.clip_pos = u.proj * float4(inst.view_position + float3(c * u.half_size, 0.0f), 1.0f);
-    out.uv = c;
-    out.view_z = inst.view_position.z;
-    out.color = color_rim.rgb;
-    out.rim_scale = color_rim.a * u.light_params.y;
+    out.clip_pos = u.proj * float4(inst.view_position.xy * (zf / min(zc, -0.30f)), zf, 1.0f);
+    out.psize    = clamp(2.0f * rpx + 2.0f, 1.0f, 511.0f);
+    out.cpx      = float2(cc.x / cc.w * 0.5f + 0.5f, 0.5f - cc.y / cc.w * 0.5f) * vp;
+    out.inv_rpx  = 1.0f / max(rpx, 1e-4f);
+    out.view_pos = inst.view_position;
+    out.color    = color_rim.rgb;
+    out.energy   = color_rim.a;
     return out;
 }
 
 fragment SphereFsOut fs_sphere(
     SphereVsOut in [[stage_in]],
-    constant RenderUniforms& u [[buffer(1)]]
+    constant RenderUniforms& u [[buffer(1)]],
+    texturecube<float, access::sample> alps_cube [[texture(0)]]
 ) {
-    float r2 = dot(in.uv, in.uv);
+    float2 uv = (in.clip_pos.xy - in.cpx) * in.inv_rpx;
+    uv.y = -uv.y;
+    float r2 = dot(uv, uv);
     if (r2 > 1.0f) discard_fragment();
     float nz = sqrt(1.0f - r2);
-    float3 n = float3(in.uv, nz);
+    float3 n_view = float3(uv, nz);
 
-    float vz = in.view_z + nz * u.half_size;
+    float r = u.half_size;
+    float3 vp = in.view_pos + n_view * r;
+    float vz = min(vp.z, -0.30f);
     float hw_depth = -u.proj[2][2] - u.proj[3][2] / vz;
 
-    float ca = u.light_params.z;
-    float sa = u.light_params.w;
-    float3 l1 = float3(LIGHT1_SCALED.x * ca - LIGHT1_SCALED.z * sa, LIGHT1_SCALED.y, LIGHT1_SCALED.x * sa + LIGHT1_SCALED.z * ca);
-    float3 l2 = float3(LIGHT2_SCALED.x * ca - LIGHT2_SCALED.z * sa, LIGHT2_SCALED.y, LIGHT2_SCALED.x * sa + LIGHT2_SCALED.z * ca);
+    float3 n_world = normalize((u.inv_view * float4(n_view, 0.0f)).xyz);
+    float3 world_pos = (u.inv_view * float4(vp, 1.0f)).xyz;
+    float3 v_world = normalize(u.camera_pos_time.xyz - world_pos);
 
-    float lit = (0.42f + max(0.0f, dot(n, l1)) + max(0.0f, dot(n, l2)) + max(0.0f, dot(n, LIGHT3_SCALED))) * u.light_params.x;
-    float rim = (1.0f - nz) * (1.0f - nz) * in.rim_scale;
+    float ca = u.light_params.z, sa = u.light_params.w;
+    float3 base_sun = normalize(float3(0.48f, 0.68f, 0.44f));
+    float3 sun_dir = normalize(float3(base_sun.x * ca - base_sun.z * sa, base_sun.y, base_sun.x * sa + base_sun.z * ca));
+
+    float ndv = clamp(dot(n_world, v_world), 0.001f, 1.0f);
+    float ndl = max(dot(n_world, sun_dir), 0.0f);
+    float hemi = clamp(n_world.y * 0.5f + 0.5f, 0.0f, 1.0f);
+    float cavity = 0.55f + 0.45f * hemi;
+
+    float3 body_albedo = in.color * in.color; // linearize vibrant glacier color
+    float3 amb = mix(float3(0.14f, 0.26f, 0.42f), float3(0.38f, 0.58f, 0.84f), hemi);
+    float3 body = body_albedo * cavity * (amb * 0.72f + float3(1.85f, 1.72f, 1.54f) * (ndl * 0.95f)) * u.light_params.x;
+
+    float fres = 0.0204f + 0.9796f * pow(1.0f - ndv, 5.0f);
+    float3 refl = reflect(-v_world, n_world);
+    float3 env = water_alpine_env(refl, sun_dir, u.camera_pos_time.w, in.energy * 0.5f, alps_cube, false);
+
+    float3 h_sun = normalize(sun_dir + v_world);
+    float ndh = max(dot(n_world, h_sun), 0.0f);
+    float spec = pow(ndh, mix(260.0f, 48.0f, in.energy)) * mix(3.2f, 0.45f, in.energy) * u.light_params.x;
+
+    float3 col = mix(body, env, clamp(fres * 0.92f, 0.04f, 0.94f)) + float3(1.0f, 0.98f, 0.94f) * spec;
+
+    // Crisp sunlit white foam spray droplets on violent splashes
+    float foam = smoothstep(0.62f, 0.90f, in.energy);
+    float3 foam_col = float3(0.95f, 0.98f, 1.0f) * (0.48f + 1.05f * ndl) * u.light_params.x;
+    col = mix(col, foam_col, foam * 0.85f);
 
     SphereFsOut out;
-    out.color = float4(in.color * lit + float3(rim), 1.0f);
+    out.color = float4(col, 1.0f);
     out.depth = hw_depth;
     return out;
 }

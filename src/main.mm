@@ -8,6 +8,7 @@
 
 #include "shared_types.h"
 #include "bunny_mesh.h"
+#include "alps_terrain.h"
 #include "camera.h"
 #include "simulator.h"
 #include "renderer.h"
@@ -115,8 +116,9 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
 static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const std::string& outDir) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     BunnyAssets assets = loadStanfordBunnyAssets(device);
+    AlpsTerrainAssets alps = loadSwissAlpsTerrain(device);
     MLSMPMSimulator sim(device, library, assets.sdfTexture);
-    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, assets.vertices);
+    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, alps);
 
     const uint32_t W = 1600, H = 1000;
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -129,35 +131,67 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     OrbitCamera cam;
     cam.setAspect((float)W, (float)H);
     cam.followBoat = false;
-    cam.target = simd_make_float3(POOL_CENTER_X + 6.0f, 34.0f, POOL_CENTER_Z);
+    cam.target = simd_make_float3(POOL_CENTER_X, 6.0f, POOL_CENTER_Z);
     cam.yaw = 0.34f;
-    cam.pitch = -0.32f;
-    cam.distance = 222.0f;
+    cam.pitch = -0.24f;
+    cam.distance = 520.0f;
     cam.rebuildMatrices();
 
     const float radius = 0.72f;
-    double gpuSum = 0.0;
-    int timed = 0;
-    for (int f = 0; f < 44; f++) {
-        RenderUniforms ru = makeRenderUniforms(cam, sim, W, H, radius, true, 0);
-        renderer.updateUniforms(ru);
+    uint32_t slot = 0;
 
+    auto stepOne = [&]() {
+        uint32_t s = slot++ % FluidRenderer::kMaxInFlight;
+        RenderUniforms ru = makeRenderUniforms(cam, sim, W, H, radius, true, 0);
+        renderer.updateUniforms(ru, s);
+
+        bool markAll = sim.consumeMarkAllFlag();
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        sim.step(cb, 1.0f / 60.0f,
-                 [&](id<MTLBlitCommandEncoder> blit, uint32_t n) { renderer.prepareCull(blit, n); },
-                 [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> pos, uint32_t n) { renderer.appendCull(enc, pos, n); });
-        renderer.encodeRender(cb, nil, offscreenTex, sim.bunnyBuffer(), sim.numParticles, true, true);
+        sim.step(cb, 1.0f / 60.0f, s,
+                 [&](id<MTLBlitCommandEncoder> blit, uint32_t n) {
+                     renderer.prepareCull(blit, n, s, sim.frameIndex(), markAll);
+                 });
+        renderer.encodeCull(cb, sim.activePosBuffer(), sim.activeVisFlagBuffer(), sim.numParticles, s);
+        renderer.encodeRender(cb, nil, offscreenTex, sim.bunnyBuffer(), sim.numParticles, true, true, s);
         [cb commit];
         [cb waitUntilCompleted];
-        if (f >= 10) {
-            gpuSum += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-            timed++;
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    };
+
+    auto runFrames = [&](int count, int warmup, const std::string& pngName) {
+        double gpuSum = 0.0;
+        int timed = 0;
+        for (int f = 0; f < count; f++) {
+            double ms = stepOne();
+            if (f >= warmup) {
+                gpuSum += ms;
+                timed++;
+            }
+        }
+        saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/" + pngName);
+        double avgMs = gpuSum / std::max(1, timed);
+        printf("TIDAL_MPM particles=%u fluid=%.2fms (%.1f FPS)\n",
+               sim.numParticles, avgMs, 1000.0 / std::max(0.1, avgMs));
+    };
+
+    runFrames(44, 10, "bunny_alps_2m.png");
+    for (int w = 0; w < 6; w++) {
+        sim.spawnWave(WAVE_SPAWN_PARTICLES);
+        for (int k = 0; k < 10; k++) {
+            (void)stepOne();
         }
     }
-    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bunny_tsunami.png");
-    double avgMs = gpuSum / std::max(1, timed);
-    printf("TIDAL_MPM particles=%u fluid=%.2fms (%.1f FPS)\n",
-           sim.numParticles, avgMs, 1000.0 / std::max(0.1, avgMs));
+    runFrames(30, 5, "bunny_alps_6m.png");
+
+    // Also verify underside look-UP view through the floating see-through water!
+    cam.target = simd_make_float3(POOL_CENTER_X, 30.0f, POOL_CENTER_Z);
+    cam.yaw = 0.38f;
+    cam.pitch = 0.42f;
+    cam.distance = 440.0f;
+    cam.rebuildMatrices();
+    (void)stepOne();
+    (void)stepOne();
+    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bunny_alps_under.png");
     return 0;
 }
 
@@ -246,6 +280,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     std::chrono::steady_clock::time_point _fpsWindowStart;
     int _fpsFrames;
     float _displayedFps;
+    dispatch_semaphore_t _inFlightSem;
+    uint32_t _frameSlot;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
@@ -255,9 +291,12 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     if (!library) { [NSApp terminate:nil]; return; }
 
     _queue = [_device newCommandQueue];
+    _inFlightSem = dispatch_semaphore_create(FluidRenderer::kMaxInFlight);
+    _frameSlot = 0;
     BunnyAssets assets = loadStanfordBunnyAssets(_device);
+    AlpsTerrainAssets alps = loadSwissAlpsTerrain(_device);
     _sim = std::make_unique<MLSMPMSimulator>(_device, library, assets.sdfTexture);
-    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, assets.vertices);
+    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, alps);
 
     _fluidMode = true;
     _paused = false;
@@ -287,10 +326,10 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _mtkView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     _camera.followBoat = false;
-    _camera.target = simd_make_float3(POOL_CENTER_X + 6.0f, 34.0f, POOL_CENTER_Z);
+    _camera.target = simd_make_float3(POOL_CENTER_X, 6.0f, POOL_CENTER_Z);
     _camera.yaw = 0.34f;
-    _camera.pitch = -0.32f;
-    _camera.distance = 222.0f;
+    _camera.pitch = -0.24f;
+    _camera.distance = 520.0f;
     _camera.setAspect(1440.0f, 900.0f);
     _camera.rebuildMatrices();
 
@@ -312,7 +351,9 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         if (keyCode < 256) s->_keys[keyCode] = down;
         if (!down) return;
         NSString* c = [chars lowercaseString];
-        if ([c isEqualToString:@" "] || [c isEqualToString:@"r"]) {
+        if ([c isEqualToString:@" "]) {
+            s->_sim->spawnWave(WAVE_SPAWN_PARTICLES);
+        } else if ([c isEqualToString:@"r"]) {
             s->_sim->resetTsunami(DEFAULT_PARTICLES);
         } else if ([c isEqualToString:@"f"]) {
             s->_fluidMode = !s->_fluidMode;
@@ -395,12 +436,12 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         [panel addSubview:b];
         return b;
     };
-    addBtn(@"Launch Tsunami (Space)", 12, pw - 24, @selector(onLaunchTsunami:));
+    addBtn(@"Spawn Wave (Space)", 12, pw - 24, @selector(onSpawnWave:));
     y -= 28;
     addBtn(@"Bunny Material (H)", 12, pw - 24, @selector(onCycleMat:));
     y -= 28;
     _pauseBtn = addBtn(@"Pause (P)", 12, (pw - 30) * 0.5, @selector(onPauseToggle:));
-    addBtn(@"Reset (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onLaunchTsunami:));
+    addBtn(@"Reset (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onResetTsunami:));
 
     [_mtkView addSubview:panel];
 }
@@ -410,7 +451,12 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     [_window makeFirstResponder:_mtkView];
 }
 
-- (void)onLaunchTsunami:(id)sender {
+- (void)onSpawnWave:(id)sender {
+    _sim->spawnWave(WAVE_SPAWN_PARTICLES);
+    [_window makeFirstResponder:_mtkView];
+}
+
+- (void)onResetTsunami:(id)sender {
     _sim->resetTsunami(DEFAULT_PARTICLES);
     [_window makeFirstResponder:_mtkView];
 }
@@ -441,8 +487,12 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 }
 
 - (void)drawInMTKView:(MTKView*)view {
+    dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
     id<CAMetalDrawable> drawable = view.currentDrawable;
-    if (!drawable) return;
+    if (!drawable) {
+        dispatch_semaphore_signal(_inFlightSem);
+        return;
+    }
 
     auto now = std::chrono::steady_clock::now();
     float dt = std::clamp(std::chrono::duration<float>(now - _lastFrameTime).count(), 0.001f, 0.05f);
@@ -455,27 +505,34 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         _camera.moveWASD(fwd, rgt, up, dt);
     }
 
+    uint32_t slot = _frameSlot++ % FluidRenderer::kMaxInFlight;
     uint32_t w = (uint32_t)drawable.texture.width;
     uint32_t h = (uint32_t)drawable.texture.height;
     RenderUniforms ru = makeRenderUniforms(_camera, *_sim, w, h, _particleRadius, _fluidMode, _matMode);
-    _renderer->updateUniforms(ru);
+    _renderer->updateUniforms(ru, slot);
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    dispatch_semaphore_t sem = _inFlightSem;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull) {
+        dispatch_semaphore_signal(sem);
+    }];
+
     if (!_paused) {
-        _sim->step(cb, dt,
-                   [&](id<MTLBlitCommandEncoder> blit, uint32_t n) { _renderer->prepareCull(blit, n); },
-                   [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> pos, uint32_t n) { _renderer->appendCull(enc, pos, n); });
+        bool markAll = _sim->consumeMarkAllFlag();
+        _sim->step(cb, dt, slot,
+                   [&](id<MTLBlitCommandEncoder> blit, uint32_t n) {
+                       _renderer->prepareCull(blit, n, slot, _sim->frameIndex(), markAll);
+                   });
+        _renderer->encodeCull(cb, _sim->activePosBuffer(), _sim->activeVisFlagBuffer(), _sim->numParticles, slot);
     } else if (_sim->numParticles > 0) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        _renderer->prepareCull(blit, _sim->numParticles);
+        _renderer->prepareCull(blit, _sim->numParticles, slot, _sim->frameIndex(), true);
         [blit endEncoding];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-        _renderer->appendCull(enc, _sim->activePosBuffer(), _sim->numParticles);
-        [enc endEncoding];
+        _renderer->encodeCull(cb, _sim->activePosBuffer(), _sim->activeVisFlagBuffer(), _sim->numParticles, slot);
     }
 
     _renderer->encodeRender(cb, view.currentRenderPassDescriptor, drawable.texture,
-                            _sim->bunnyBuffer(), _sim->numParticles, _fluidMode, true);
+                            _sim->bunnyBuffer(), _sim->numParticles, _fluidMode, true, slot);
     [cb presentDrawable:drawable];
     [cb commit];
 
