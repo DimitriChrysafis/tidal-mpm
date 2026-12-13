@@ -27,11 +27,13 @@ static simd_float4 quatFromAxisAngle(simd_float3 axis, float rad) {
 MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, id<MTLTexture> bunnySdfTex)
     : bunnySdfTex_(bunnySdfTex) {
     for (int i = 0; i < 2; i++) {
-        posBufs_[i] = [device newBufferWithLength:(size_t)MAX_PARTICLES * 16 options:MTLResourceStorageModePrivate];
-        velBufs_[i] = [device newBufferWithLength:(size_t)MAX_PARTICLES * 8  options:MTLResourceStorageModePrivate];
-        c03Bufs_[i] = [device newBufferWithLength:(size_t)MAX_PARTICLES * 8  options:MTLResourceStorageModePrivate];
-        c47Bufs_[i] = [device newBufferWithLength:(size_t)MAX_PARTICLES * 8  options:MTLResourceStorageModePrivate];
+        posBufs_[i]     = [device newBufferWithLength:(size_t)MAX_PARTICLES * 16 options:MTLResourceStorageModePrivate];
+        velBufs_[i]     = [device newBufferWithLength:(size_t)MAX_PARTICLES * 8  options:MTLResourceStorageModePrivate];
+        c03Bufs_[i]     = [device newBufferWithLength:(size_t)MAX_PARTICLES * 8  options:MTLResourceStorageModePrivate];
+        c47Bufs_[i]     = [device newBufferWithLength:(size_t)MAX_PARTICLES * 8  options:MTLResourceStorageModePrivate];
+        visFlagBufs_[i] = [device newBufferWithLength:(size_t)MAX_PARTICLES      options:MTLResourceStorageModePrivate];
     }
+    permBuf_ = [device newBufferWithLength:(size_t)MAX_PARTICLES * 4 options:MTLResourceStorageModePrivate];
 
     size_t gridCells = (size_t)GRID_X * GRID_Y * GRID_Z;
     cellBuf_         = [device newBufferWithLength:gridCells * 16 options:MTLResourceStorageModePrivate];
@@ -56,10 +58,12 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, i
         memcpy(b6IndirectBuf_.contents, &initB6, sizeof(initB6));
     }
 
-    simParamsBuf_ = [device newBufferWithLength:sizeof(SimParams) options:MTLResourceStorageModeShared];
-    bunnyBuf_     = [device newBufferWithLength:sizeof(BunnyState) options:MTLResourceStorageModeShared];
+    for (uint32_t i = 0; i < kMaxInFlight; i++) {
+        simParamsBufs_[i] = [device newBufferWithLength:sizeof(SimParams) options:MTLResourceStorageModeShared];
+    }
+    bunnyBuf_      = [device newBufferWithLength:sizeof(BunnyState) options:MTLResourceStorageModeShared];
+    bunnyStageBuf_ = [device newBufferWithLength:sizeof(BunnyState) options:MTLResourceStorageModeShared];
 
-    emitParticlesPSO_ = makeSimPSO(device, library, @"emit_particles");
     emitHistPSO_      = makeSimPSO(device, library, @"emit_histogram");
     scanBlocksPSO_    = makeSimPSO(device, library, @"scan_blocks");
     scanGroupsPSO_    = makeSimPSO(device, library, @"scan_groups");
@@ -81,12 +85,16 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, i
 void MLSMPMSimulator::placeBunnyForTsunami() {
     simd_float4 q = quatFromAxisAngle(simd_make_float3(0.0f, 1.0f, 0.0f), 0.18f);
     BunnyState b = {};
-    b.pos_scale   = simd_make_float4(POOL_CENTER_X + 22.0f, POOL_FLOOR_Y + 16.5f, POOL_CENTER_Z, BUNNY_SIZE);
+    b.pos_scale   = simd_make_float4(POOL_CENTER_X + 20.0f, POOL_FLOOR_Y + 21.0f, POOL_CENTER_Z, BUNNY_SIZE);
     b.quat        = q;
     b.vel_density = simd_make_float4(0.0f, 0.0f, 0.0f, bunnyDensity);
     b.omega_pad   = simd_make_float4(0.0f, 0.0f, 0.0f, 0.25f);
     b.metrics     = simd_make_float4(POOL_FLOOR_Y + 10.0f, 0.0f, 0.0f, 0.0f);
-    memcpy(bunnyBuf_.contents, &b, sizeof(b));
+    memcpy(bunnyStageBuf_.contents, &b, sizeof(b));
+    if (frameIndex_ == 0) {
+        memcpy(bunnyBuf_.contents, &b, sizeof(b));
+    }
+    bunnyResetPending_ = true;
 }
 
 void MLSMPMSimulator::resetTsunami(uint32_t newTarget) {
@@ -94,11 +102,25 @@ void MLSMPMSimulator::resetTsunami(uint32_t newTarget) {
     numParticles = 0;
     bufIdx_ = 0;
     frameIndex_ = 0;
-    framesSinceSort_ = 0;
     simTime = 0.0f;
     needsFullClear_ = true;
-    sortPending_ = true;
+    histValid_ = false;
+    markAllPending_ = true;
+    pendingSpawnMode_ = 0u;
+    waveSeed_ = 0u;
     placeBunnyForTsunami();
+}
+
+void MLSMPMSimulator::spawnWave(uint32_t waveCount) {
+    waveSeed_++;
+    if (targetParticles < (uint32_t)MAX_PARTICLES) {
+        targetParticles = std::min((uint32_t)MAX_PARTICLES, targetParticles + waveCount);
+        pendingSpawnMode_ = 1u;
+    } else {
+        pendingSpawnMode_ = 2u;
+    }
+    histValid_ = false;
+    markAllPending_ = true;
 }
 
 BunnyState MLSMPMSimulator::readBunnyState() const {
@@ -110,8 +132,8 @@ BunnyState MLSMPMSimulator::readBunnyState() const {
 void MLSMPMSimulator::step(
     id<MTLCommandBuffer> cmdBuf,
     float deltaTime,
-    const std::function<void(id<MTLBlitCommandEncoder>, uint32_t)>& onBeforeCompute,
-    const std::function<void(id<MTLComputeCommandEncoder>, id<MTLBuffer>, uint32_t)>& onAfterCompute
+    uint32_t frameSlot,
+    const std::function<void(id<MTLBlitCommandEncoder>, uint32_t)>& onBeforeCompute
 ) {
     float ts = std::clamp(timeScale, 0.05f, 1.0f);
     float simDt = 0.20f * ts;
@@ -121,24 +143,28 @@ void MLSMPMSimulator::step(
     uint32_t oldCount = numParticles;
     uint32_t newCount = targetParticles;
     numParticles = newCount;
-    if (newCount != oldCount) sortPending_ = true;
 
-    bool doSort = sortPending_ || (framesSinceSort_ >= sortInterval_);
+    uint32_t spawnMode = pendingSpawnMode_;
+    pendingSpawnMode_ = 0u;
+    bool needEmitHist = !histValid_ || (oldCount != newCount) || (spawnMode != 0u);
 
     SimParams params = {};
     params.particle_count = newCount;
     params.old_count      = oldCount;
     params.frame_index    = frameIndex_;
-    params.slice_stride   = (oldCount == newCount) ? 8u : 1u;
+    params.slice_stride   = (oldCount == newCount && spawnMode == 0u) ? 8u : 1u;
     params.num_b6         = NUM_B6;
     params.num_b6_groups  = NUM_B6_GROUPS;
+    params.spawn_mode     = spawnMode;
+    params.wave_seed      = waveSeed_;
     params.sim_dt         = simDt;
     params.time_scale     = ts;
     params.sim_time       = simTime;
     params.bunny_density  = bunnyDensity;
     params.bunny_enabled  = 1.0f;
     params.wave_surge     = waveSurge;
-    memcpy(simParamsBuf_.contents, &params, sizeof(params));
+    id<MTLBuffer> spBuf = simParamsBufs_[frameSlot % kMaxInFlight];
+    memcpy(spBuf.contents, &params, sizeof(params));
 
     {
         id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
@@ -148,7 +174,14 @@ void MLSMPMSimulator::step(
             [blit fillBuffer:b6CountsBuf_ range:NSMakeRange(0, b6CountsBuf_.length) value:0];
             [blit fillBuffer:indirectBufs_[0] range:NSMakeRange(0, 4) value:0];
             [blit fillBuffer:indirectBufs_[1] range:NSMakeRange(0, 4) value:0];
+            [blit fillBuffer:visFlagBufs_[0] range:NSMakeRange(0, visFlagBufs_[0].length) value:1];
             needsFullClear_ = false;
+        } else if (needEmitHist) {
+            [blit fillBuffer:b6CountsBuf_ range:NSMakeRange(0, b6CountsBuf_.length) value:0];
+        }
+        if (bunnyResetPending_) {
+            [blit copyFromBuffer:bunnyStageBuf_ sourceOffset:0 toBuffer:bunnyBuf_ destinationOffset:0 size:sizeof(BunnyState)];
+            bunnyResetPending_ = false;
         }
         if (onBeforeCompute) onBeforeCompute(blit, newCount);
         [blit endEncoding];
@@ -157,66 +190,57 @@ void MLSMPMSimulator::step(
     id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     uint32_t partGroups256 = (newCount + 255u) / 256u;
 
-    if (doSort) {
+    // Sort EVERY frame (eliminates unsorted-frame tile escape & global atomic storms!).
+    // On steady-state frames, skip emit_histogram completely using g2p_sub1's fused b6_counts!
+    if (needEmitHist) {
         [enc setComputePipelineState:emitHistPSO_];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
         [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
         [enc setBuffer:c03Bufs_[bufIdx_] offset:0 atIndex:2];
         [enc setBuffer:c47Bufs_[bufIdx_] offset:0 atIndex:3];
         [enc setBuffer:b6CountsBuf_ offset:0 atIndex:4];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:5];
+        [enc setBuffer:spBuf offset:0 atIndex:5];
+        [enc setBuffer:visFlagBufs_[bufIdx_] offset:0 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(partGroups256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        [enc setComputePipelineState:scanBlocksPSO_];
-        [enc setBuffer:b6CountsBuf_ offset:0 atIndex:0];
-        [enc setBuffer:b6OffsetsBuf_ offset:0 atIndex:1];
-        [enc setBuffer:b6GroupMetaBuf_ offset:0 atIndex:2];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(NUM_B6_GROUPS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        [enc setComputePipelineState:scanGroupsPSO_];
-        [enc setBuffer:b6GroupMetaBuf_ offset:0 atIndex:0];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:1];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-        [enc setComputePipelineState:finalizeBinsPSO_];
-        [enc setBuffer:b6CountsBuf_ offset:0 atIndex:0];
-        [enc setBuffer:b6OffsetsBuf_ offset:0 atIndex:1];
-        [enc setBuffer:b6GroupMetaBuf_ offset:0 atIndex:2];
-        [enc setBuffer:b6BinRangesBuf_ offset:0 atIndex:3];
-        [enc setBuffer:b6WriteCursorBuf_ offset:0 atIndex:4];
-        [enc setBuffer:activeB6Buf_ offset:0 atIndex:5];
-        [enc setBuffer:b6IndirectBuf_ offset:0 atIndex:6];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(NUM_B6_GROUPS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        uint32_t dstIdx = bufIdx_ ^ 1u;
-        [enc setComputePipelineState:scatterPSO_];
-        [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
-        [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
-        [enc setBuffer:c03Bufs_[bufIdx_] offset:0 atIndex:2];
-        [enc setBuffer:c47Bufs_[bufIdx_] offset:0 atIndex:3];
-        [enc setBuffer:posBufs_[dstIdx] offset:0 atIndex:4];
-        [enc setBuffer:velBufs_[dstIdx] offset:0 atIndex:5];
-        [enc setBuffer:c03Bufs_[dstIdx] offset:0 atIndex:6];
-        [enc setBuffer:c47Bufs_[dstIdx] offset:0 atIndex:7];
-        [enc setBuffer:b6WriteCursorBuf_ offset:0 atIndex:8];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(partGroups256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        bufIdx_ = dstIdx;
-        sortPending_ = false;
-        framesSinceSort_ = 0;
-    } else {
-        [enc setComputePipelineState:emitParticlesPSO_];
-        [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
-        [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
-        [enc setBuffer:c03Bufs_[bufIdx_] offset:0 atIndex:2];
-        [enc setBuffer:c47Bufs_[bufIdx_] offset:0 atIndex:3];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(partGroups256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        framesSinceSort_++;
     }
+
+    [enc setComputePipelineState:scanBlocksPSO_];
+    [enc setBuffer:b6CountsBuf_ offset:0 atIndex:0];
+    [enc setBuffer:b6OffsetsBuf_ offset:0 atIndex:1];
+    [enc setBuffer:b6GroupMetaBuf_ offset:0 atIndex:2];
+    [enc setBuffer:spBuf offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(NUM_B6_GROUPS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc setComputePipelineState:scanGroupsPSO_];
+    [enc setBuffer:b6GroupMetaBuf_ offset:0 atIndex:0];
+    [enc setBuffer:spBuf offset:0 atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc setComputePipelineState:finalizeBinsPSO_];
+    [enc setBuffer:b6CountsBuf_ offset:0 atIndex:0];
+    [enc setBuffer:b6OffsetsBuf_ offset:0 atIndex:1];
+    [enc setBuffer:b6GroupMetaBuf_ offset:0 atIndex:2];
+    [enc setBuffer:b6BinRangesBuf_ offset:0 atIndex:3];
+    [enc setBuffer:b6WriteCursorBuf_ offset:0 atIndex:4];
+    [enc setBuffer:activeB6Buf_ offset:0 atIndex:5];
+    [enc setBuffer:b6IndirectBuf_ offset:0 atIndex:6];
+    [enc setBuffer:spBuf offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(NUM_B6_GROUPS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // Deferred-state scatter: copies pos + vis_flag + perm_buf (skips 48B/particle vel/C copy!)
+    uint32_t prevBufIdx = bufIdx_;
+    uint32_t dstIdx = bufIdx_ ^ 1u;
+    [enc setComputePipelineState:scatterPSO_];
+    [enc setBuffer:posBufs_[prevBufIdx] offset:0 atIndex:0];
+    [enc setBuffer:posBufs_[dstIdx] offset:0 atIndex:1];
+    [enc setBuffer:permBuf_ offset:0 atIndex:2];
+    [enc setBuffer:visFlagBufs_[prevBufIdx] offset:0 atIndex:3];
+    [enc setBuffer:visFlagBufs_[dstIdx] offset:0 atIndex:4];
+    [enc setBuffer:b6WriteCursorBuf_ offset:0 atIndex:5];
+    [enc setBuffer:spBuf offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(partGroups256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    bufIdx_ = dstIdx;
 
     for (int sub = 0; sub < 2; sub++) {
         id<MTLBuffer> prevInd = indirectBufs_[sub ^ 1];
@@ -228,8 +252,8 @@ void MLSMPMSimulator::step(
         [enc setBuffer:dirtyBuf_ offset:0 atIndex:2];
         [enc dispatchThreadgroupsWithIndirectBuffer:prevInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
 
-        bool useSub0 = (sub == 0 && doSort);
-        [enc setComputePipelineState:(useSub0 ? p2g1Sub0PSO_ : p2g1Sub1PSO_)];
+        bool isSub0 = (sub == 0);
+        [enc setComputePipelineState:(isSub0 ? p2g1Sub0PSO_ : p2g1Sub1PSO_)];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
         [enc setBuffer:b6BinRangesBuf_ offset:0 atIndex:1];
         [enc setBuffer:activeB6Buf_ offset:0 atIndex:2];
@@ -239,27 +263,32 @@ void MLSMPMSimulator::step(
         [enc setBuffer:currInd offset:0 atIndex:6];
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:(useSub0 ? p2g2Sub0PSO_ : p2g2Sub1PSO_)];
+        // Substep 0 reads deferred vel/C from prevBufIdx via permBuf_; substep 1 reads sorted bufIdx_!
+        uint32_t stateIdx = isSub0 ? prevBufIdx : bufIdx_;
+        [enc setComputePipelineState:(isSub0 ? p2g2Sub0PSO_ : p2g2Sub1PSO_)];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
-        [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
-        [enc setBuffer:c03Bufs_[bufIdx_] offset:0 atIndex:2];
-        [enc setBuffer:c47Bufs_[bufIdx_] offset:0 atIndex:3];
+        [enc setBuffer:velBufs_[stateIdx] offset:0 atIndex:1];
+        [enc setBuffer:c03Bufs_[stateIdx] offset:0 atIndex:2];
+        [enc setBuffer:c47Bufs_[stateIdx] offset:0 atIndex:3];
         [enc setBuffer:b6BinRangesBuf_ offset:0 atIndex:4];
         [enc setBuffer:activeB6Buf_ offset:0 atIndex:5];
         [enc setBuffer:cellBuf_ offset:0 atIndex:6];
         [enc setBuffer:prevInd offset:0 atIndex:7];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:8];
+        [enc setBuffer:spBuf offset:0 atIndex:8];
+        if (isSub0) {
+            [enc setBuffer:permBuf_ offset:0 atIndex:9];
+        }
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [enc setComputePipelineState:updateGridPSO_];
         [enc setBuffer:cellBuf_ offset:0 atIndex:0];
         [enc setBuffer:activeBlocksBuf_ offset:0 atIndex:1];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:2];
+        [enc setBuffer:spBuf offset:0 atIndex:2];
         [enc setBuffer:bunnyBuf_ offset:0 atIndex:3];
         [enc setTexture:bunnySdfTex_ atIndex:0];
         [enc dispatchThreadgroupsWithIndirectBuffer:currInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
 
-        [enc setComputePipelineState:(useSub0 ? g2pSub0PSO_ : g2pSub1PSO_)];
+        [enc setComputePipelineState:(isSub0 ? g2pSub0PSO_ : g2pSub1PSO_)];
         [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
         [enc setBuffer:velBufs_[bufIdx_] offset:0 atIndex:1];
         [enc setBuffer:c03Bufs_[bufIdx_] offset:0 atIndex:2];
@@ -267,8 +296,11 @@ void MLSMPMSimulator::step(
         [enc setBuffer:b6BinRangesBuf_ offset:0 atIndex:4];
         [enc setBuffer:activeB6Buf_ offset:0 atIndex:5];
         [enc setBuffer:cellBuf_ offset:0 atIndex:6];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:7];
+        [enc setBuffer:spBuf offset:0 atIndex:7];
         [enc setBuffer:bunnyBuf_ offset:0 atIndex:8];
+        if (!isSub0) {
+            [enc setBuffer:b6CountsBuf_ offset:0 atIndex:9];
+        }
         [enc setTexture:bunnySdfTex_ atIndex:0];
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
@@ -276,10 +308,10 @@ void MLSMPMSimulator::step(
     [enc setComputePipelineState:updateBunnyPSO_];
     [enc setBuffer:bunnyBuf_ offset:0 atIndex:0];
     [enc setBuffer:cellBuf_ offset:0 atIndex:1];
-    [enc setBuffer:simParamsBuf_ offset:0 atIndex:2];
+    [enc setBuffer:spBuf offset:0 atIndex:2];
     [enc setTexture:bunnySdfTex_ atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-    if (onAfterCompute) onAfterCompute(enc, posBufs_[bufIdx_], newCount);
     [enc endEncoding];
+    histValid_ = true;
 }

@@ -105,7 +105,8 @@ kernel void p2g_1_sub0(
     device uint* active_blocks       [[buffer(5)]],
     device atomic_uint* indirect_u32 [[buffer(6)]],
     uint wg_id                       [[threadgroup_position_in_grid]],
-    uint lid                         [[thread_index_in_threadgroup]]
+    uint lid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
 ) {
     if (wg_id == 0u && lid == 0u) {
         atomic_store_explicit(&indirect_u32[1], 1u, memory_order_relaxed);
@@ -140,43 +141,19 @@ kernel void p2g_1_sub0(
         w[1] = 0.75f - d * d;
         w[2] = 0.5f * (0.5f + d) * (0.5f + d);
 
-        int3 base_l = cidx - int3(1) - origin;
-        bool all_in = (base_l.x >= 0 && base_l.x <= 5 &&
-                       base_l.y >= 0 && base_l.y <= 5 &&
-                       base_l.z >= 0 && base_l.z <= 5);
+        float wz_fp[3] = { w[0].z * FP_MULT, w[1].z * FP_MULT, w[2].z * FP_MULT };
+        int3 base_l = clamp(cidx - int3(1) - origin, int3(0), int3(5));
 
-        if (all_in) {
-            for (int gx = 0; gx < 3; gx++) {
-                float wx = w[gx].x;
-                int x_off = (base_l.x + gx) * 8;
-                for (int gy = 0; gy < 3; gy++) {
-                    float wxy = wx * w[gy].y;
-                    int xy_off = (x_off + base_l.y + gy) * 9 + base_l.z;
-                    for (int gz = 0; gz < 3; gz++) {
-                        int m_fp = int(round(wxy * w[gz].z * FP_MULT));
-                        if (m_fp != 0) {
-                            atomic_fetch_add_explicit(&s_mass[xy_off + gz], m_fp, memory_order_relaxed);
-                        }
-                    }
-                }
-            }
-        } else {
-            for (int gx = 0; gx < 3; gx++) {
-                int rx = cidx.x + gx - 1;
-                if (rx < 0 || rx >= GRID_X) continue;
-                float wx = w[gx].x;
-                for (int gy = 0; gy < 3; gy++) {
-                    int ry = cidx.y + gy - 1;
-                    if (ry < 0 || ry >= GRID_Y) continue;
-                    float wxy = wx * w[gy].y;
-                    for (int gz = 0; gz < 3; gz++) {
-                        int rz = cidx.z + gz - 1;
-                        if (rz < 0 || rz >= GRID_Z) continue;
-                        int m_fp = int(round(wxy * w[gz].z * FP_MULT));
-                        if (m_fp != 0) {
-                            atomic_fetch_add_explicit(&cells_i32[cell_index(rx, ry, rz) * 4u + 3u], m_fp, memory_order_relaxed);
-                            mark_block_active(block_index(rx >> 3, ry >> 3, rz >> 3), dirty, active_blocks, indirect_u32);
-                        }
+        for (int gx = 0; gx < 3; gx++) {
+            float wx = w[gx].x;
+            int x_off = (base_l.x + gx) * 8;
+            for (int gy = 0; gy < 3; gy++) {
+                float wxy = wx * w[gy].y;
+                int xy_off = (x_off + base_l.y + gy) * 9 + base_l.z;
+                for (int gz = 0; gz < 3; gz++) {
+                    int m_fp = int(wxy * wz_fp[gz] + 0.5f);
+                    if (m_fp != 0) {
+                        atomic_fetch_add_explicit(&s_mass[xy_off + gz], m_fp, memory_order_relaxed);
                     }
                 }
             }
@@ -186,6 +163,7 @@ kernel void p2g_1_sub0(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int3 base_blk = max(origin, int3(0)) >> 3;
+    uint my_mask = 0u;
     for (uint idx = lid; idx < 512u; idx += 128u) {
         int lz = int(idx & 7u);
         int ly = int((idx >> 3u) & 7u);
@@ -197,10 +175,13 @@ kernel void p2g_1_sub0(
             if (g.x >= 0 && g.x < GRID_X && g.y >= 0 && g.y < GRID_Y && g.z >= 0 && g.z < GRID_Z) {
                 atomic_fetch_add_explicit(&cells_i32[cell_index(g.x, g.y, g.z) * 4u + 3u], m, memory_order_relaxed);
                 int3 db = (g >> 3) - base_blk;
-                uint bit = 1u << uint((db.x << 2) | (db.y << 1) | db.z);
-                atomic_fetch_or_explicit(&tg_blk_mask, bit, memory_order_relaxed);
+                my_mask |= 1u << uint((db.x << 2) | (db.y << 1) | db.z);
             }
         }
+    }
+    uint sg_mask = simd_or(my_mask);
+    if (lane == 0u && sg_mask != 0u) {
+        atomic_fetch_or_explicit(&tg_blk_mask, sg_mask, memory_order_relaxed);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -228,7 +209,8 @@ kernel void p2g_1_sub1(
     device uint* active_blocks       [[buffer(5)]],
     device atomic_uint* indirect_u32 [[buffer(6)]],
     uint wg_id                       [[threadgroup_position_in_grid]],
-    uint lid                         [[thread_index_in_threadgroup]]
+    uint lid                         [[thread_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
 ) {
     if (wg_id == 0u && lid == 0u) {
         atomic_store_explicit(&indirect_u32[1], 1u, memory_order_relaxed);
@@ -263,6 +245,7 @@ kernel void p2g_1_sub1(
         w[1] = 0.75f - d * d;
         w[2] = 0.5f * (0.5f + d) * (0.5f + d);
 
+        float wz_fp[3] = { w[0].z * FP_MULT, w[1].z * FP_MULT, w[2].z * FP_MULT };
         int3 base_l = cidx - int3(1) - origin;
         bool all_in = (base_l.x >= 0 && base_l.x <= 7 &&
                        base_l.y >= 0 && base_l.y <= 7 &&
@@ -276,7 +259,7 @@ kernel void p2g_1_sub1(
                     float wxy = wx * w[gy].y;
                     int xy_off = (x_off + base_l.y + gy) * 10 + base_l.z;
                     for (int gz = 0; gz < 3; gz++) {
-                        int m_fp = int(round(wxy * w[gz].z * FP_MULT));
+                        int m_fp = int(wxy * wz_fp[gz] + 0.5f);
                         if (m_fp != 0) {
                             atomic_fetch_add_explicit(&s_mass[xy_off + gz], m_fp, memory_order_relaxed);
                         }
@@ -295,7 +278,7 @@ kernel void p2g_1_sub1(
                     for (int gz = 0; gz < 3; gz++) {
                         int rz = cidx.z + gz - 1;
                         if (rz < 0 || rz >= GRID_Z) continue;
-                        int m_fp = int(round(wxy * w[gz].z * FP_MULT));
+                        int m_fp = int(wxy * wz_fp[gz] + 0.5f);
                         if (m_fp != 0) {
                             atomic_fetch_add_explicit(&cells_i32[cell_index(rx, ry, rz) * 4u + 3u], m_fp, memory_order_relaxed);
                             mark_block_active(block_index(rx >> 3, ry >> 3, rz >> 3), dirty, active_blocks, indirect_u32);
@@ -309,6 +292,7 @@ kernel void p2g_1_sub1(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int3 base_blk = max(origin, int3(0)) >> 3;
+    uint my_mask = 0u;
     for (uint idx = lid; idx < 1000u; idx += 128u) {
         int lz  = int(idx % 10u);
         int tmp = int(idx / 10u);
@@ -321,10 +305,13 @@ kernel void p2g_1_sub1(
             if (g.x >= 0 && g.x < GRID_X && g.y >= 0 && g.y < GRID_Y && g.z >= 0 && g.z < GRID_Z) {
                 atomic_fetch_add_explicit(&cells_i32[cell_index(g.x, g.y, g.z) * 4u + 3u], m, memory_order_relaxed);
                 int3 db = (g >> 3) - base_blk;
-                uint bit = 1u << uint((db.x * 3 + db.y) * 3 + db.z);
-                atomic_fetch_or_explicit(&tg_blk_mask, bit, memory_order_relaxed);
+                my_mask |= 1u << uint((db.x * 3 + db.y) * 3 + db.z);
             }
         }
+    }
+    uint sg_mask = simd_or(my_mask);
+    if (lane == 0u && sg_mask != 0u) {
+        atomic_fetch_or_explicit(&tg_blk_mask, sg_mask, memory_order_relaxed);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -379,7 +366,7 @@ inline float3x3 unpack_cmat(float4 c03, float4 c47, float c22) {
 }
 
 // -------------------------------------------------------------------------
-// P2G Pass 2 (Substep 0): EOS + 8x8x8 padded 576 momentum scatter
+// P2G Pass 2 (Substep 0): Deferred-state vel/C read via perm_buf + 8x8x8 576 tile
 // -------------------------------------------------------------------------
 kernel void p2g_2_sub0(
     device const float4* pos_buf           [[buffer(0)]],
@@ -391,6 +378,7 @@ kernel void p2g_2_sub0(
     device atomic_int* cells_i32           [[buffer(6)]],
     device DispatchIndirectArgs* other_ind [[buffer(7)]],
     constant SimParams& params             [[buffer(8)]],
+    device const uint* perm_buf            [[buffer(9)]],
     uint wg_id                             [[threadgroup_position_in_grid]],
     uint lid                               [[thread_index_in_threadgroup]]
 ) {
@@ -432,11 +420,13 @@ kernel void p2g_2_sub0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const float3 FP_CLAMP = float3(25.0f * FP_MULT);
     for (uint p = range.x + lid; p < range.y; p += 128u) {
         float3 pos = pos_buf[p].xyz;
-        float4 v4  = float4(vel_buf[p]);
-        float4 c03 = float4(c03_buf[p]);
-        float4 c47 = float4(c47_buf[p]);
+        uint src_p = perm_buf[p];
+        float4 v4  = float4(vel_buf[src_p]);
+        float4 c03 = float4(c03_buf[src_p]);
+        float4 c47 = float4(c47_buf[src_p]);
         float3 vel = v4.xyz;
         float3x3 C = unpack_cmat(c03, c47, v4.w);
 
@@ -448,89 +438,41 @@ kernel void p2g_2_sub0(
         w[1] = 0.75f - d * d;
         w[2] = 0.5f * (0.5f + d) * (0.5f + d);
 
-        int3 base_l = cidx - int3(1) - origin;
-        bool all_in = (base_l.x >= 0 && base_l.x <= 5 &&
-                       base_l.y >= 0 && base_l.y <= 5 &&
-                       base_l.z >= 0 && base_l.z <= 5);
+        int3 base_l = clamp(cidx - int3(1) - origin, int3(0), int3(5));
 
         float density = 0.0f;
-        if (all_in) {
-            for (int gx = 0; gx < 3; gx++) {
-                float wx = w[gx].x;
-                int x_off = (base_l.x + gx) * 8;
-                for (int gy = 0; gy < 3; gy++) {
-                    float wxy = wx * w[gy].y;
-                    int xy_off = (x_off + base_l.y + gy) * 9 + base_l.z;
-                    for (int gz = 0; gz < 3; gz++) {
-                        density += (wxy * w[gz].z) * s_mass[xy_off + gz];
-                    }
-                }
-            }
-        } else {
-            for (int gx = 0; gx < 3; gx++) {
-                int rx = cidx.x + gx - 1;
-                if (rx < 0 || rx >= GRID_X) continue;
-                float wx = w[gx].x;
-                for (int gy = 0; gy < 3; gy++) {
-                    int ry = cidx.y + gy - 1;
-                    if (ry < 0 || ry >= GRID_Y) continue;
-                    float wxy = wx * w[gy].y;
-                    for (int gz = 0; gz < 3; gz++) {
-                        int rz = cidx.z + gz - 1;
-                        if (rz < 0 || rz >= GRID_Z) continue;
-                        int raw_m = atomic_load_explicit(&cells_i32[cell_index(rx, ry, rz) * 4u + 3u], memory_order_relaxed);
-                        density += (wxy * w[gz].z) * (float(raw_m) * INV_FP_MULT);
-                    }
+        for (int gx = 0; gx < 3; gx++) {
+            float wx = w[gx].x;
+            int x_off = (base_l.x + gx) * 8;
+            for (int gy = 0; gy < 3; gy++) {
+                float wxy = wx * w[gy].y;
+                int xy_off = (x_off + base_l.y + gy) * 9 + base_l.z;
+                for (int gz = 0; gz < 3; gz++) {
+                    density += (wxy * w[gz].z) * s_mass[xy_off + gz];
                 }
             }
         }
 
         float3x3 affine = compute_affine_momentum(density, C, dt);
+        float wz_fp[3] = { w[0].z * FP_MULT, w[1].z * FP_MULT, w[2].z * FP_MULT };
 
-        if (all_in) {
-            for (int gx = 0; gx < 3; gx++) {
-                float dx = float(gx - 1) - d.x;
-                float wx = w[gx].x;
-                int x_off = (base_l.x + gx) * 8;
-                for (int gy = 0; gy < 3; gy++) {
-                    float dy = float(gy - 1) - d.y;
-                    float wxy = wx * w[gy].y;
-                    int xy_off = (x_off + base_l.y + gy) * 9 + base_l.z;
-                    for (int gz = 0; gz < 3; gz++) {
-                        float dz = float(gz - 1) - d.z;
-                        float weight = wxy * w[gz].z;
-                        float3 mom = clamp(weight * (vel + affine * float3(dx, dy, dz)), float3(-25.0f), float3(25.0f));
-                        int3 m_fp  = int3(round(mom * FP_MULT));
-                        uint t = uint(xy_off + gz);
-                        if (m_fp.x != 0) atomic_fetch_add_explicit(&s_px[t], m_fp.x, memory_order_relaxed);
-                        if (m_fp.y != 0) atomic_fetch_add_explicit(&s_py[t], m_fp.y, memory_order_relaxed);
-                        if (m_fp.z != 0) atomic_fetch_add_explicit(&s_pz[t], m_fp.z, memory_order_relaxed);
-                    }
-                }
-            }
-        } else {
-            for (int gx = 0; gx < 3; gx++) {
-                int rx = cidx.x + gx - 1;
-                if (rx < 0 || rx >= GRID_X) continue;
-                float dx = float(gx - 1) - d.x;
-                float wx = w[gx].x;
-                for (int gy = 0; gy < 3; gy++) {
-                    int ry = cidx.y + gy - 1;
-                    if (ry < 0 || ry >= GRID_Y) continue;
-                    float dy = float(gy - 1) - d.y;
-                    float wxy = wx * w[gy].y;
-                    for (int gz = 0; gz < 3; gz++) {
-                        int rz = cidx.z + gz - 1;
-                        if (rz < 0 || rz >= GRID_Z) continue;
-                        float dz = float(gz - 1) - d.z;
-                        float weight = wxy * w[gz].z;
-                        float3 mom = clamp(weight * (vel + affine * float3(dx, dy, dz)), float3(-25.0f), float3(25.0f));
-                        int3 m_fp  = int3(round(mom * FP_MULT));
-                        uint base_c = cell_index(rx, ry, rz) * 4u;
-                        if (m_fp.x != 0) atomic_fetch_add_explicit(&cells_i32[base_c + 0u], m_fp.x, memory_order_relaxed);
-                        if (m_fp.y != 0) atomic_fetch_add_explicit(&cells_i32[base_c + 1u], m_fp.y, memory_order_relaxed);
-                        if (m_fp.z != 0) atomic_fetch_add_explicit(&cells_i32[base_c + 2u], m_fp.z, memory_order_relaxed);
-                    }
+        for (int gx = 0; gx < 3; gx++) {
+            float dx = float(gx - 1) - d.x;
+            float wx = w[gx].x;
+            int x_off = (base_l.x + gx) * 8;
+            for (int gy = 0; gy < 3; gy++) {
+                float dy = float(gy - 1) - d.y;
+                float wxy = wx * w[gy].y;
+                int xy_off = (x_off + base_l.y + gy) * 9 + base_l.z;
+                for (int gz = 0; gz < 3; gz++) {
+                    float dz = float(gz - 1) - d.z;
+                    float weight_fp = wxy * wz_fp[gz];
+                    float3 mom_fp = clamp(weight_fp * (vel + affine * float3(dx, dy, dz)), -FP_CLAMP, FP_CLAMP);
+                    int3 m_fp = int3(round(mom_fp));
+                    uint t = uint(xy_off + gz);
+                    if (m_fp.x != 0) atomic_fetch_add_explicit(&s_px[t], m_fp.x, memory_order_relaxed);
+                    if (m_fp.y != 0) atomic_fetch_add_explicit(&s_py[t], m_fp.y, memory_order_relaxed);
+                    if (m_fp.z != 0) atomic_fetch_add_explicit(&s_pz[t], m_fp.z, memory_order_relaxed);
                 }
             }
         }
@@ -668,6 +610,8 @@ kernel void p2g_2_sub1(
         }
 
         float3x3 affine = compute_affine_momentum(density, C, dt);
+        float wz_fp[3] = { w[0].z * FP_MULT, w[1].z * FP_MULT, w[2].z * FP_MULT };
+        const float3 FP_CLAMP = float3(25.0f * FP_MULT);
 
         if (all_in) {
             for (int gx = 0; gx < 3; gx++) {
@@ -680,9 +624,9 @@ kernel void p2g_2_sub1(
                     int xy_off = (x_off + base_l.y + gy) * 10 + base_l.z;
                     for (int gz = 0; gz < 3; gz++) {
                         float dz = float(gz - 1) - d.z;
-                        float weight = wxy * w[gz].z;
-                        float3 mom = clamp(weight * (vel + affine * float3(dx, dy, dz)), float3(-25.0f), float3(25.0f));
-                        int3 m_fp  = int3(round(mom * FP_MULT));
+                        float weight_fp = wxy * wz_fp[gz];
+                        float3 mom_fp = clamp(weight_fp * (vel + affine * float3(dx, dy, dz)), -FP_CLAMP, FP_CLAMP);
+                        int3 m_fp  = int3(round(mom_fp));
                         uint t = uint(xy_off + gz);
                         if (m_fp.x != 0) atomic_fetch_add_explicit(&s_px[t], m_fp.x, memory_order_relaxed);
                         if (m_fp.y != 0) atomic_fetch_add_explicit(&s_py[t], m_fp.y, memory_order_relaxed);
@@ -705,9 +649,9 @@ kernel void p2g_2_sub1(
                         int rz = cidx.z + gz - 1;
                         if (rz < 0 || rz >= GRID_Z) continue;
                         float dz = float(gz - 1) - d.z;
-                        float weight = wxy * w[gz].z;
-                        float3 mom = clamp(weight * (vel + affine * float3(dx, dy, dz)), float3(-25.0f), float3(25.0f));
-                        int3 m_fp  = int3(round(mom * FP_MULT));
+                        float weight_fp = wxy * wz_fp[gz];
+                        float3 mom_fp = clamp(weight_fp * (vel + affine * float3(dx, dy, dz)), -FP_CLAMP, FP_CLAMP);
+                        int3 m_fp  = int3(round(mom_fp));
                         uint base_c = cell_index(rx, ry, rz) * 4u;
                         if (m_fp.x != 0) atomic_fetch_add_explicit(&cells_i32[base_c + 0u], m_fp.x, memory_order_relaxed);
                         if (m_fp.y != 0) atomic_fetch_add_explicit(&cells_i32[base_c + 1u], m_fp.y, memory_order_relaxed);

@@ -10,7 +10,7 @@
 
 #include "common.metal"
 
-constant int POOL_BULK_MASS_FP = 5500000;
+constant int POOL_BULK_MASS_FP = 550000;
 
 inline uint cell_index(int x, int y, int z) {
     return uint(((x * GRID_Y) + y) * GRID_Z + z);
@@ -83,7 +83,7 @@ inline PoolSample sample_pool_column(float3 p_sample, device const int4* cells) 
             wet_run++;
             if (!ps.found && wet_run >= 2) {
                 ps.found = true;
-                float frac = clamp((w_avg - float(POOL_BULK_MASS_FP)) / 14000000.0f, 0.0f, 0.85f);
+                float frac = clamp((w_avg - float(POOL_BULK_MASS_FP)) / 1400000.0f, 0.0f, 0.85f);
                 ps.surf_y = float(y + 1) + 0.35f + frac;
             }
             if (ps.found && fabs((float(y) + 0.5f) - p_sample.y) <= 6.0f && c0.w > POOL_BULK_MASS_FP) {

@@ -117,36 +117,66 @@ inline float3 emit_or_guard_particle(
     device half4* c47_buf,
     constant SimParams& params
 ) {
-    // Tsunami wave wall (73%) + shallow pool sheet (27%) for newly initialized particles
+    // Newly spawned particles: initial tsunami+sheet (spawn_mode==0) or additive wave wall (spawn_mode==1)
     if (p >= params.old_count) {
         uint count = max(params.particle_count - params.old_count, 1u);
         uint idx   = p - params.old_count;
-        uint seed  = params.frame_index + 17u;
+        uint seed  = params.frame_index + params.wave_seed * 131u + 17u;
 
         float3 pos;
         float3 vel = float3(0.0f);
-        uint wall_c = (count * 73u) / 100u;
+        float surge = max(0.5f, params.wave_surge);
 
-        if (idx < wall_c) {
-            float3 bmin = float3(POOL_MIN_X + 0.8f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
-            float3 bmax = float3(POOL_MIN_X + 48.0f, POOL_FLOOR_Y + 68.0f, POOL_MAX_Z - 0.8f);
-            pos = spawn_box_stratified(idx, wall_c, bmin, bmax, p, seed);
-            float h_frac = clamp((pos.y - POOL_FLOOR_Y) / 68.0f, 0.0f, 1.0f);
-            float surge  = max(0.5f, params.wave_surge);
-            vel = float3((1.15f + 0.95f * h_frac) * surge, 0.0f, 0.0f);
+        if (params.spawn_mode == 1u) {
+            float3 bmin = float3(POOL_MIN_X + 0.8f, POOL_FLOOR_Y + 14.0f, POOL_MIN_Z + 0.8f);
+            float3 bmax = float3(POOL_MIN_X + 34.0f, POOL_FLOOR_Y + 48.0f, POOL_MAX_Z - 0.8f);
+            pos = spawn_box_stratified(idx, count, bmin, bmax, p, seed);
+            float h_frac = clamp((pos.y - (POOL_FLOOR_Y + 14.0f)) / 34.0f, 0.0f, 1.0f);
+            vel = float3((1.35f + 1.05f * h_frac) * surge, -0.15f, 0.0f);
         } else {
-            uint rem_i = idx - wall_c;
-            uint rem_n = max(count - wall_c, 1u);
-            float3 bmin = float3(POOL_MIN_X + 48.0f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
-            float3 bmax = float3(POOL_MAX_X - 0.8f,  POOL_FLOOR_Y + 10.8f, POOL_MAX_Z - 0.8f);
-            pos = spawn_box_stratified(rem_i, rem_n, bmin, bmax, p, seed);
+            uint wall_c = (count * 75u) / 100u;
+            if (idx < wall_c) {
+                float3 bmin = float3(POOL_MIN_X + 0.8f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
+                float3 bmax = float3(POOL_MIN_X + 44.0f, POOL_FLOOR_Y + 50.0f, POOL_MAX_Z - 0.8f);
+                pos = spawn_box_stratified(idx, wall_c, bmin, bmax, p, seed);
+                float h_frac = clamp((pos.y - POOL_FLOOR_Y) / 50.0f, 0.0f, 1.0f);
+                vel = float3((1.30f + 1.05f * h_frac) * surge, 0.0f, 0.0f);
+            } else {
+                uint rem_i = idx - wall_c;
+                uint rem_n = max(count - wall_c, 1u);
+                float3 bmin = float3(POOL_MIN_X + 44.0f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
+                float3 bmax = float3(POOL_MAX_X - 0.8f,  POOL_FLOOR_Y + 4.0f, POOL_MAX_Z - 0.8f);
+                pos = spawn_box_stratified(rem_i, rem_n, bmin, bmax, p, seed);
+            }
         }
 
-        pos_buf[p] = float4(pos, length(vel));
+        pos_buf[p] = float4(pos, pack_speed_foam(length(vel), 0.0f));
         vel_buf[p] = half4(half(vel.x), half(vel.y), half(vel.z), 0.0h);
         c03_buf[p] = half4(0.0h);
         c47_buf[p] = half4(0.0h);
         return pos;
+    }
+
+    // At MAX_PARTICLES cap, Space recycles a strided slice into a new wave without resetting the pool
+    if (params.spawn_mode == 2u) {
+        const uint stride = 8u;
+        uint target_rem = params.wave_seed % stride;
+        if ((p % stride) == target_rem) {
+            uint slice_n = max((params.particle_count + stride - 1u) / stride, 1u);
+            uint idx = p / stride;
+            uint seed = params.frame_index + params.wave_seed * 131u + 29u;
+            float3 bmin = float3(POOL_MIN_X + 0.8f, POOL_FLOOR_Y + 18.0f, POOL_MIN_Z + 0.8f);
+            float3 bmax = float3(POOL_MIN_X + 34.0f, POOL_FLOOR_Y + 52.0f, POOL_MAX_Z - 0.8f);
+            float3 pos = spawn_box_stratified(idx, slice_n, bmin, bmax, p, seed);
+            float h_frac = clamp((pos.y - (POOL_FLOOR_Y + 18.0f)) / 34.0f, 0.0f, 1.0f);
+            float surge = max(0.5f, params.wave_surge);
+            float3 vel = float3((1.35f + 1.05f * h_frac) * surge, -0.15f, 0.0f);
+            pos_buf[p] = float4(pos, pack_speed_foam(length(vel), 0.0f));
+            vel_buf[p] = half4(half(vel.x), half(vel.y), half(vel.z), 0.0h);
+            c03_buf[p] = half4(0.0h);
+            c47_buf[p] = half4(0.0h);
+            return pos;
+        }
     }
 
     float4 cur = pos_buf[p];
@@ -163,7 +193,7 @@ inline float3 emit_or_guard_particle(
             mix(POOL_FLOOR_Y + 2.0f, POOL_FLOOR_Y + 20.0f, r.y),
             mix(POOL_MIN_Z + 2.0f, POOL_MAX_Z - 2.0f, r.z)
         );
-        pos_buf[p] = float4(pos, 0.0f);
+        pos_buf[p] = float4(pos, pack_speed_foam(0.0f, 0.0f));
         vel_buf[p] = half4(0.0h);
         c03_buf[p] = half4(0.0h);
         c47_buf[p] = half4(0.0h);
@@ -191,8 +221,10 @@ kernel void emit_histogram(
     device half4* c47_buf          [[buffer(3)]],
     device atomic_uint* b6_counts  [[buffer(4)]],
     constant SimParams& params     [[buffer(5)]],
+    device uchar* vis_flag         [[buffer(6)]],
     uint p                         [[thread_position_in_grid]],
-    uint lid                       [[thread_index_in_threadgroup]]
+    uint lid                       [[thread_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
 ) {
     threadgroup atomic_uint local_count[27];
     threadgroup int3 s_base_b3[1];
@@ -204,7 +236,9 @@ kernel void emit_histogram(
     bool valid = (p < params.particle_count);
     int3 b3 = int3(0);
     if (valid) {
+        bool spawned = (p >= params.old_count) || (params.spawn_mode == 2u && ((p % 8u) == (params.wave_seed % 8u)));
         float3 pos = emit_or_guard_particle(p, pos_buf, vel_buf, c03_buf, c47_buf, params);
+        if (spawned) vis_flag[p] = 1u;
         b3 = b6_coord(pos);
     }
 
@@ -214,13 +248,26 @@ kernel void emit_histogram(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int3 base_b3 = s_base_b3[0];
+    bool in_local = false;
+    uint slot = 0u;
     if (valid) {
         int3 d = b3 - base_b3 + int3(1);
         if (d.x >= 0 && d.x <= 2 && d.y >= 0 && d.y <= 2 && d.z >= 0 && d.z <= 2) {
-            uint slot = uint((d.x * 3 + d.y) * 3 + d.z);
-            atomic_fetch_add_explicit(&local_count[slot], 1u, memory_order_relaxed);
+            in_local = true;
+            slot = uint((d.x * 3 + d.y) * 3 + d.z);
         } else {
             atomic_fetch_add_explicit(&b6_counts[b6_index(b3)], 1u, memory_order_relaxed);
+        }
+    }
+
+    for (uint s = 0u; s < 27u; s++) {
+        ulong m = (ulong)simd_ballot(valid && in_local && slot == s);
+        if (m != 0ul) {
+            uint cnt = uint(popcount(m));
+            uint first = uint(ctz(m));
+            if (lane == first) {
+                atomic_fetch_add_explicit(&local_count[s], cnt, memory_order_relaxed);
+            }
         }
     }
 
@@ -355,13 +402,18 @@ kernel void scan_blocks(
     if (base + 3u < n_bins) b6_offsets[base + 3u] = thread_p_off + s3;
 }
 
-// Single SIMD-group exclusive scan over NUM_B6_GROUPS (29 <= 32).
+// 2-level threadgroup exclusive scan over NUM_B6_GROUPS (up to 256 groups -> 262,144 bins).
 // Writes grand totals into group_meta[num_groups]: (.x=particles, .y=heavy, .z=light, .w=total_active).
 kernel void scan_groups(
     device uint4* group_meta   [[buffer(0)]],
     constant SimParams& params [[buffer(1)]],
-    uint lid                   [[thread_index_in_threadgroup]]
+    uint lid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sg                    [[simdgroup_index_in_threadgroup]],
+    uint num_sg                [[simdgroups_per_threadgroup]]
 ) {
+    threadgroup uint4 sg_totals[32];
+
     uint ng = (params.num_b6_groups > 0u) ? params.num_b6_groups : NUM_B6_GROUPS;
     uint4 v = (lid < ng) ? group_meta[lid] : uint4(0u);
 
@@ -373,11 +425,31 @@ kernel void scan_groups(
     uint ty = simd_sum(v.y);
     uint tz = simd_sum(v.z);
 
-    if (lid < ng) {
-        group_meta[lid] = uint4(px, py, pz, 0u);
+    if (lane == 0u) {
+        sg_totals[sg] = uint4(tx, ty, tz, 0u);
     }
-    if (lid == 0u) {
-        group_meta[ng] = uint4(tx, ty, tz, ty + tz);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint4 s = (lane < num_sg) ? sg_totals[lane] : uint4(0u);
+        uint spx = simd_prefix_exclusive_sum(s.x);
+        uint spy = simd_prefix_exclusive_sum(s.y);
+        uint spz = simd_prefix_exclusive_sum(s.z);
+        uint gx = simd_sum(s.x);
+        uint gy = simd_sum(s.y);
+        uint gz = simd_sum(s.z);
+        if (lane < num_sg) {
+            sg_totals[lane] = uint4(spx, spy, spz, 0u);
+        }
+        if (lane == 0u) {
+            group_meta[ng] = uint4(gx, gy, gz, gy + gz);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid < ng) {
+        uint4 off = sg_totals[sg];
+        group_meta[lid] = uint4(off.x + px, off.y + py, off.z + pz, 0u);
     }
 }
 
@@ -469,20 +541,19 @@ kernel void finalize_bins(
     }
 }
 
-// 3x3x3 threadgroup pre-aggregated scatter copying all 4 SoA particle buffers (40B/particle).
+// Deferred-state SIMD-ballot pre-aggregated scatter:
+// Copies ONLY pos (16B) + vis_flag (1B) + perm_idx (4B), eliminating 48B/particle vel/C copy!
 kernel void scatter(
     device const float4* src_pos         [[buffer(0)]],
-    device const half4* src_vel          [[buffer(1)]],
-    device const half4* src_c03          [[buffer(2)]],
-    device const half4* src_c47          [[buffer(3)]],
-    device float4* dst_pos               [[buffer(4)]],
-    device half4* dst_vel                [[buffer(5)]],
-    device half4* dst_c03                [[buffer(6)]],
-    device half4* dst_c47                [[buffer(7)]],
-    device atomic_uint* b6_write_cursor  [[buffer(8)]],
-    constant SimParams& params           [[buffer(9)]],
+    device float4* dst_pos               [[buffer(1)]],
+    device uint* perm_buf                [[buffer(2)]],
+    device const uchar* src_vis          [[buffer(3)]],
+    device uchar* dst_vis                [[buffer(4)]],
+    device atomic_uint* b6_write_cursor  [[buffer(5)]],
+    constant SimParams& params           [[buffer(6)]],
     uint p                               [[thread_position_in_grid]],
-    uint lid                             [[thread_index_in_threadgroup]]
+    uint lid                             [[thread_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]]
 ) {
     threadgroup atomic_uint local_count[27];
     threadgroup uint local_base[27];
@@ -495,6 +566,7 @@ kernel void scatter(
 
     bool valid = (p < params.particle_count);
     float4 p_pos = valid ? src_pos[p] : float4(0.0f);
+    uchar  p_vis = valid ? src_vis[p] : 1u;
     int3 b3      = valid ? b6_coord(p_pos.xyz) : int3(0);
 
     if (lid == 0u) {
@@ -505,14 +577,29 @@ kernel void scatter(
     int3 base_b3 = s_base_b3[0];
     bool in_local = false;
     uint slot = 0u;
-    uint local_rank = 0u;
-
     if (valid) {
         int3 d = b3 - base_b3 + int3(1);
         if (d.x >= 0 && d.x <= 2 && d.y >= 0 && d.y <= 2 && d.z >= 0 && d.z <= 2) {
             in_local = true;
             slot = uint((d.x * 3 + d.y) * 3 + d.z);
-            local_rank = atomic_fetch_add_explicit(&local_count[slot], 1u, memory_order_relaxed);
+        }
+    }
+
+    uint local_rank = 0u;
+    ulong lowmask = (lane == 0u) ? 0ul : ((1ul << lane) - 1ul);
+    for (uint s = 0u; s < 27u; s++) {
+        ulong m = (ulong)simd_ballot(valid && in_local && slot == s);
+        if (m != 0ul) {
+            uint first = uint(ctz(m));
+            uint cnt   = uint(popcount(m));
+            uint base  = 0u;
+            if (lane == first) {
+                base = atomic_fetch_add_explicit(&local_count[s], cnt, memory_order_relaxed);
+            }
+            base = simd_shuffle(base, first);
+            if (valid && in_local && slot == s) {
+                local_rank = base + uint(popcount(m & lowmask));
+            }
         }
     }
 
@@ -533,14 +620,30 @@ kernel void scatter(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (valid) {
-        uint dst_idx = in_local
-            ? (local_base[slot] + local_rank)
-            : atomic_fetch_add_explicit(&b6_write_cursor[b6_index(b3)], 1u, memory_order_relaxed);
+    uint dst_idx = in_local ? (local_base[slot] + local_rank) : 0u;
+    uint my_bin  = valid ? b6_index(b3) : 0xFFFFFFFFu;
+    if (simd_sum(uint(valid && !in_local)) > 0u) {
+        for (uint t = 0u; t < 32u; t++) {
+            uint kt = simd_shuffle(my_bin, t);
+            ulong m = (ulong)simd_ballot(valid && !in_local && my_bin == kt);
+            if (m != 0ul) {
+                uint first = uint(ctz(m));
+                uint cnt   = uint(popcount(m));
+                uint chunk = 0u;
+                if (lane == t && t == first) {
+                    chunk = atomic_fetch_add_explicit(&b6_write_cursor[kt], cnt, memory_order_relaxed);
+                }
+                chunk = simd_shuffle(chunk, t);
+                if (valid && !in_local && my_bin == kt && t == first) {
+                    dst_idx = chunk + uint(popcount(m & lowmask));
+                }
+            }
+        }
+    }
 
-        dst_pos[dst_idx] = p_pos;
-        dst_vel[dst_idx] = src_vel[p];
-        dst_c03[dst_idx] = src_c03[p];
-        dst_c47[dst_idx] = src_c47[p];
+    if (valid) {
+        dst_pos[dst_idx]  = p_pos;
+        perm_buf[dst_idx] = p;
+        dst_vis[dst_idx]  = p_vis;
     }
 }

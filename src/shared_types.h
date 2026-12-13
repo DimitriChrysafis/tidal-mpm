@@ -22,45 +22,46 @@ using namespace metal;
 #define SHARED_MAT4   simd_float4x4
 #endif
 
-// Grid dimensions: 192 x 120 x 192 -> B6: 32 x 20 x 32 = 20,480 bins, 8^3 blocks: 24 x 15 x 24 = 8,640
-#define GRID_X 192
+// Grid dimensions: 360 x 120 x 360 -> B6: 60 x 20 x 60 = 72,000 bins, 8^3 blocks: 45 x 15 x 45 = 30,375
+#define GRID_X 360
 #define GRID_Y 120
-#define GRID_Z 192
+#define GRID_Z 360
 
-#define BLOCKS_X 24
+#define BLOCKS_X 45
 #define BLOCKS_Y 15
-#define BLOCKS_Z 24
+#define BLOCKS_Z 45
 #define TOTAL_BLOCKS (BLOCKS_X * BLOCKS_Y * BLOCKS_Z)
 
-#define B6_X 32
+#define B6_X 60
 #define B6_Y 20
-#define B6_Z 32
+#define B6_Z 60
 #define NUM_B6 (B6_X * B6_Y * B6_Z)
-#define NUM_B6_GROUPS 20
+#define NUM_B6_GROUPS 71
 
-#define MAX_PARTICLES 2500000
-#define DEFAULT_PARTICLES 1650000
+#define MAX_PARTICLES 6500000
+#define DEFAULT_PARTICLES 2200000
+#define WAVE_SPAWN_PARTICLES 850000
 
-// Large square architectural pool inside 192 x 120 x 192 domain
-#define POOL_MIN_X 14.0f
-#define POOL_MAX_X 178.0f
-#define POOL_CENTER_X 96.0f
+// 4x area invisible-walled square basin (328 x 328) inside 360 x 120 x 360 domain
+#define POOL_MIN_X 16.0f
+#define POOL_MAX_X 344.0f
+#define POOL_CENTER_X 180.0f
 
-#define POOL_MIN_Z 14.0f
-#define POOL_MAX_Z 178.0f
-#define POOL_CENTER_Z 96.0f
+#define POOL_MIN_Z 16.0f
+#define POOL_MAX_Z 344.0f
+#define POOL_CENTER_Z 180.0f
 
 #define POOL_FLOOR_Y 8.0f
 #define POOL_WATER_Y 36.0f
 #define POOL_WALL_TOP_Y 41.0f
 
 // Stanford Bunny physical size & 3D SDF half-extent
-#define BUNNY_SIZE 34.0f
+#define BUNNY_SIZE 44.0f
 #define BUNNY_SDF_DIM 64
 #define BUNNY_SDF_HALF_EXT 0.65f
 
-#define FP_MULT 10000000.0f
-#define INV_FP_MULT 1e-7f
+#define FP_MULT 1000000.0f
+#define INV_FP_MULT 1e-6f
 
 // 6-DOF Rigid-Body Stanford Bunny State (96 bytes, 16-byte aligned)
 struct BunnyState {
@@ -80,8 +81,8 @@ struct SimParams {
 
     uint32_t num_b6;
     uint32_t num_b6_groups;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t spawn_mode;
+    uint32_t wave_seed;
 
     float sim_dt;
     float time_scale;
@@ -111,9 +112,9 @@ struct RenderUniforms {
 
 struct CullParams {
     uint32_t particle_count;
+    uint32_t frame_index;
+    uint32_t mark_all;
     uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
 };
 
 struct VisibleInstance {
@@ -124,6 +125,11 @@ struct VisibleInstance {
 struct MeshVertex {
     SHARED_FLOAT4 position;
     SHARED_FLOAT4 normal;
+};
+
+struct AlpsVertex {
+    SHARED_FLOAT4 pos_elev;  // xyz = world position, w = real elevation in meters
+    SHARED_FLOAT4 nrm_uv;    // xyz = world normal, w = unused/apron
 };
 
 struct DrawIndirectArgs {

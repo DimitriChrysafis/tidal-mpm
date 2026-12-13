@@ -5,17 +5,27 @@
 
 class MLSMPMSimulator {
 public:
+    static constexpr uint32_t kMaxInFlight = 3;
+
     MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, id<MTLTexture> bunnySdfTex);
 
     void resetTsunami(uint32_t targetParticles = DEFAULT_PARTICLES);
+    void spawnWave(uint32_t waveCount = WAVE_SPAWN_PARTICLES);
 
     void step(id<MTLCommandBuffer> cmdBuf,
               float deltaTime,
-              const std::function<void(id<MTLBlitCommandEncoder>, uint32_t)>& onBeforeCompute,
-              const std::function<void(id<MTLComputeCommandEncoder>, id<MTLBuffer>, uint32_t)>& onAfterCompute);
+              uint32_t frameSlot,
+              const std::function<void(id<MTLBlitCommandEncoder>, uint32_t)>& onBeforeCompute);
 
     id<MTLBuffer> activePosBuffer() const { return posBufs_[bufIdx_]; }
+    id<MTLBuffer> activeVisFlagBuffer() const { return visFlagBufs_[bufIdx_]; }
     id<MTLBuffer> bunnyBuffer() const { return bunnyBuf_; }
+    uint32_t frameIndex() const { return frameIndex_; }
+    bool consumeMarkAllFlag() {
+        bool v = markAllPending_ || frameIndex_ <= 2u;
+        markAllPending_ = false;
+        return v;
+    }
     BunnyState readBunnyState() const;
 
     uint32_t numParticles = 0;
@@ -34,6 +44,8 @@ private:
     id<MTLBuffer> velBufs_[2];
     id<MTLBuffer> c03Bufs_[2];
     id<MTLBuffer> c47Bufs_[2];
+    id<MTLBuffer> permBuf_;
+    id<MTLBuffer> visFlagBufs_[2];
 
     id<MTLBuffer> cellBuf_;
     id<MTLBuffer> dirtyBuf_;
@@ -48,10 +60,10 @@ private:
     id<MTLBuffer> activeB6Buf_;
     id<MTLBuffer> b6IndirectBuf_;
 
-    id<MTLBuffer> simParamsBuf_;
+    id<MTLBuffer> simParamsBufs_[kMaxInFlight];
     id<MTLBuffer> bunnyBuf_;
+    id<MTLBuffer> bunnyStageBuf_;
 
-    id<MTLComputePipelineState> emitParticlesPSO_;
     id<MTLComputePipelineState> emitHistPSO_;
     id<MTLComputePipelineState> scanBlocksPSO_;
     id<MTLComputePipelineState> scanGroupsPSO_;
@@ -69,8 +81,10 @@ private:
 
     uint32_t bufIdx_ = 0;
     uint32_t frameIndex_ = 0;
-    uint32_t framesSinceSort_ = 0;
-    uint32_t sortInterval_ = 1;
     bool needsFullClear_ = true;
-    bool sortPending_ = true;
+    bool histValid_ = false;
+    bool markAllPending_ = true;
+    bool bunnyResetPending_ = true;
+    uint32_t pendingSpawnMode_ = 0;
+    uint32_t waveSeed_ = 0;
 };
