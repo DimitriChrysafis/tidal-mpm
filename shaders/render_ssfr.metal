@@ -420,9 +420,6 @@ fragment float4 fs_ssfr_composite(
         return float4(bg_unrefracted, 1.0f);
     }
 
-    int demo_id = int(round(u.render_flags.z));
-    bool crystal_air = (demo_id == int(DEMO_SPHERE_COLLISION));
-
     float2 texel = u.texel_size;
     float r_world = fluid_splat_radius(u);
     float speed_smooth = ds.y;
@@ -482,9 +479,7 @@ fragment float4 fs_ssfr_composite(
     float t = u.camera_pos_time.w;
 
     float3 n_world = normalize((u.inv_view * float4(n_view, 0.0f)).xyz);
-    // Subtle capillary micro-ripples on active pool water; smooth optical glass on airborne colliding spheres
-    float ripple_base = crystal_air ? 0.004f : 0.009f;
-    float ripple_amp = (ripple_base + 0.036f * clamp(speed_smooth, 0.0f, 1.0f)) * smoothstep(0.18f, 1.6f, eff_depth);
+    float ripple_amp = (0.009f + 0.036f * clamp(speed_smooth, 0.0f, 1.0f)) * smoothstep(0.18f, 1.6f, eff_depth);
     n_world = normalize(n_world + capillary_ripple_grad(world_pos, t) * ripple_amp);
     float3 n_view_rip = normalize((u.view * float4(n_world, 0.0f)).xyz);
 
@@ -496,9 +491,8 @@ fragment float4 fs_ssfr_composite(
     float3 sun_dir = normalize(float3(base_sun.x * ca - base_sun.z * sa, base_sun.y, base_sun.x * sa + base_sun.z * ca));
     float3 fill_dir = normalize(float3(-0.62f * ca + 0.64f * sa, 0.45f, -0.62f * sa - 0.64f * ca));
 
-    // Foreground-guarded refraction with physical optical chromatic dispersion (R/G/B IOR split)
-    float refr_scale = crystal_air ? 0.0058f : 0.0028f;
-    float refr_amp = clamp(eff_depth * refr_scale, 0.0016f, crystal_air ? 0.056f : 0.028f);
+    // Foreground-guarded refraction with physical optical chromatic dispersion
+    float refr_amp = clamp(eff_depth * 0.0028f, 0.0016f, 0.028f);
     float2 refr_off = n_view_rip.xy * float2(-refr_amp, refr_amp);
     float2 refr_uv = clamp(in.uv + refr_off, texel, float2(1.0f) - texel);
     uint2 refr_pix = uint2(clamp(int2(refr_uv * float2(dims)), int2(0), max_p));
@@ -514,9 +508,8 @@ fragment float4 fs_ssfr_composite(
     } else {
         final_bg_d = refr_bg_d;
         final_bg_hw = refr_bg_hw;
-        float disp = crystal_air ? 0.10f : 0.07f;
-        float2 uv_r = clamp(in.uv + refr_off * (1.0f + disp), texel, float2(1.0f) - texel);
-        float2 uv_b = clamp(in.uv + refr_off * (1.0f - disp), texel, float2(1.0f) - texel);
+        float2 uv_r = clamp(in.uv + refr_off * 1.07f, texel, float2(1.0f) - texel);
+        float2 uv_b = clamp(in.uv + refr_off * 0.93f, texel, float2(1.0f) - texel);
         bg_col = float3(
             bg_color_tex.sample(lin_samp, uv_r, level(0.0f)).r,
             bg_color_tex.sample(lin_samp, refr_uv, level(0.0f)).g,
@@ -524,7 +517,7 @@ fragment float4 fs_ssfr_composite(
         );
     }
 
-    // Animated sunlit underwater caustics on pool floor & submerged Stanford Bunny / pillars
+    // Animated sunlit underwater caustics on pool floor & submerged Stanford Bunny
     float refr_geo_depth = max(0.0f, final_bg_d - d0);
     if (final_bg_hw < 0.9992f && refr_geo_depth < 46.0f && refr_geo_depth > 0.14f) {
         float3 bg_vp = view_pos_from_depth(refr_uv, final_bg_d, u);
@@ -535,28 +528,24 @@ fragment float4 fs_ssfr_composite(
         bg_col += float3(0.86f, 0.98f, 1.00f) * (caust * depth_fade * sun_fac * 0.54f * light_int);
     }
 
-    // Physical Beer-Lambert optical absorption (pure crystal spring water in air; luminous sapphire-aqua in deep pool)
-    float3 sigma_a = crystal_air ? float3(0.044f, 0.013f, 0.006f) : float3(0.115f, 0.025f, 0.011f);
-    float abs_scale = crystal_air ? 0.22f : 0.44f;
-    float3 trans = exp(-eff_depth * sigma_a * abs_scale);
+    // Physical Beer-Lambert optical absorption
+    float3 sigma_a = float3(0.115f, 0.025f, 0.011f);
+    float3 trans = exp(-eff_depth * sigma_a * 0.44f);
 
     float ndl_sun = max(dot(n_world, sun_dir), 0.0f);
     float ndl_fill = max(dot(n_world, fill_dir), 0.0f);
-    float3 deep_tint = crystal_air ? float3(0.05f, 0.24f, 0.36f) : float3(0.025f, 0.30f, 0.44f);
-    float3 scatter_col = deep_tint * (0.42f + 0.54f * ndl_sun + 0.22f * ndl_fill) * light_int;
+    float3 scatter_col = float3(0.025f, 0.30f, 0.44f) * (0.42f + 0.54f * ndl_sun + 0.22f * ndl_fill) * light_int;
 
-    // Subtle physical sunlit subsurface scattering ONLY on thick backlit wave crests (never cyan-glowing spray!)
     float thin_crest = exp(-eff_depth * 0.18f) * smoothstep(0.55f, 2.8f, eff_depth);
     float back_light = pow(clamp(dot(-v_world, sun_dir) * 0.5f + 0.5f, 0.0f, 1.0f), 3.4f);
     float3 sss = float3(0.05f, 0.42f, 0.52f)
                * (thin_crest * (0.12f + 0.88f * back_light) * (0.45f + 0.55f * clamp(curvature * 1.6f, 0.0f, 1.0f)))
-               * (crystal_air ? 0.22f : (0.32f + 0.30f * rim_glow))
+               * (0.32f + 0.30f * rim_glow)
                * light_int;
 
-    // Optical internal-reflection rim contrast on crystal water silhouettes
     float ndv = clamp(dot(n_world, v_world), 0.001f, 1.0f);
     float glass_rim = pow(1.0f - ndv, 2.6f);
-    float3 body_col = bg_col * trans * mix(1.0f, 0.76f, glass_rim * (crystal_air ? 0.85f : 0.35f))
+    float3 body_col = bg_col * trans * mix(1.0f, 0.76f, glass_rim * 0.35f)
                     + scatter_col * (1.0f - trans)
                     + sss;
 
@@ -579,7 +568,7 @@ fragment float4 fs_ssfr_composite(
 
     // Natural white-silver aerated foam ONLY on violent breaking crests & fast collision spray
     float crest_cue  = smoothstep(0.28f, 0.76f, curvature);
-    float splash_cue = smoothstep(crystal_air ? 0.66f : 0.56f, 0.98f, speed_smooth);
+    float splash_cue = smoothstep(0.56f, 0.98f, speed_smooth);
     float spray_cue  = smoothstep(0.55f, 0.92f, speed_smooth) * (1.0f - smoothstep(0.30f, 1.8f, eff_depth));
     float foam_energy = clamp(crest_cue * 0.65f + splash_cue * 0.62f + spray_cue * 0.55f, 0.0f, 1.0f);
 

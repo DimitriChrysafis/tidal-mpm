@@ -7,14 +7,7 @@ class MLSMPMSimulator {
 public:
     MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, id<MTLTexture> bunnySdfTex);
 
-    void setDemo(uint32_t newDemoId);
-    void resetCurrentDemo();
-    void triggerDemoAction();
-    void dropBunny(float heightY = 82.0f, float xOffset = 0.0f, float zOffset = 0.0f, bool randomTilt = true);
-    void placeBunnyForTsunami();
-
-    const char* demoName() const;
-    const char* demoActionLabel() const;
+    void resetTsunami(uint32_t targetParticles = DEFAULT_PARTICLES);
 
     void step(id<MTLCommandBuffer> cmdBuf,
               float deltaTime,
@@ -25,20 +18,15 @@ public:
     id<MTLBuffer> bunnyBuffer() const { return bunnyBuf_; }
     BunnyState readBunnyState() const;
 
-    uint32_t demoId = DEMO_SPHERE_COLLISION;
-    uint32_t collisionVariant = 0;
     uint32_t numParticles = 0;
-    uint32_t targetParticles = 780000;
+    uint32_t targetParticles = DEFAULT_PARTICLES;
     float timeScale = 1.0f;
     float bunnyDensity = 0.72f;
-    float dropHeight = 82.0f;
+    float waveSurge = 1.0f;
     float simTime = 0.0f;
-    float jetPulse = 0.0f;
-    float waterClarity = 1.0f;
-    bool bunnyEnabled = false;
 
 private:
-    void resetBuffersForParticles(uint32_t newTarget);
+    void placeBunnyForTsunami();
 
     id<MTLTexture> bunnySdfTex_;
 
@@ -83,7 +71,6 @@ private:
     uint32_t frameIndex_ = 0;
     uint32_t framesSinceSort_ = 0;
     uint32_t sortInterval_ = 1;
-    uint32_t dropCounter_ = 0;
     bool needsFullClear_ = true;
     bool sortPending_ = true;
 };

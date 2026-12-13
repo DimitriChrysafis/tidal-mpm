@@ -73,13 +73,7 @@ kernel void update_grid(
     float fy = float(gy) + 0.5f;
     float fz = float(gz) + 0.5f;
 
-    float g_step = -0.34f * params.gravity_scale * sim_dt;
-    bool has_pillars = (params.demo_id == DEMO_FOUNTAIN_PILLARS);
-    bool is_spheres  = (params.demo_id == DEMO_SPHERE_COLLISION);
-    float wall_min_x = is_spheres ? 10.0f : POOL_MIN_X;
-    float wall_max_x = is_spheres ? 182.0f : POOL_MAX_X;
-    float wall_min_z = is_spheres ? 10.0f : POOL_MIN_Z;
-    float wall_max_z = is_spheres ? 182.0f : POOL_MAX_Z;
+    float g_step = -0.34f * sim_dt;
 
     for (int pass = 0; pass < 2; pass++) {
         int gx = bx * 8 + lx0 + pass * 4;
@@ -92,42 +86,6 @@ kernel void update_grid(
         float3 v = float3(raw.xyz) / float(raw.w);
         v.y += g_step;
 
-        if (has_pillars) {
-            // Central upward fountain geyser jet + gentle circular vortex swirl around columns
-            float dx_c = fx - POOL_CENTER_X;
-            float dz_c = fz - POOL_CENTER_Z;
-            float r2_c = dx_c * dx_c + dz_c * dz_c;
-            if (r2_c < 144.0f && fy >= 13.5f && fy <= 36.0f) {
-                float r_c = sqrt(r2_c);
-                float radial_w = smoothstep01(1.0f - r_c / 12.0f);
-                float vert_w   = smoothstep01(1.0f - fabs(fy - 22.0f) / 14.0f);
-                float target_vy = 3.75f + 1.45f * params.jet_pulse + 0.35f * sin(params.sim_time * 3.8f);
-                float blend = clamp(radial_w * vert_w * 0.42f * ts, 0.0f, 0.65f);
-                v.y = mix(v.y, target_vy, blend);
-                // Slight outward umbrella flare near top of nozzle column
-                if (r_c > 0.5f && fy > 26.0f) {
-                    float flare = (fy - 26.0f) * 0.035f * radial_w * ts;
-                    v.x += (dx_c / r_c) * flare;
-                    v.z += (dz_c / r_c) * flare;
-                }
-            } else if (r2_c > 289.0f && fy < 34.0f) {
-                // Gentle swirling vortex circulation around the 4 travertine columns
-                float r_c = sqrt(r2_c);
-                float swirl = 0.042f * smoothstep01((r_c - 17.0f) / 30.0f) * ts;
-                v.x += (-dz_c / r_c) * swirl;
-                v.z += ( dx_c / r_c) * swirl;
-            }
-
-            // Solid travertine columns & central bronze plinth boundary
-            float sd_p = pillars_sdf(p);
-            if (sd_p < 0.85f) {
-                float3 np = pillars_normal(p);
-                float vn = dot(v, np);
-                if (vn < 0.0f) v -= vn * np;
-                if (sd_p < 0.25f) v += np * ((0.25f - sd_p) * 0.45f * ts);
-            }
-        }
-
         if (near_bunny) {
             float sd = bunny_sdf_world(p, bunny, sdf_tex);
             if (sd < 1.15f) {
@@ -139,7 +97,6 @@ kernel void update_grid(
                     if (vn < 0.0f) {
                         v_rel -= vn * n;
                     }
-                    // Strong outward crown-splash displacement when falling bunny slams into the pool!
                     float pen = clamp(0.65f - sd, 0.0f, 1.2f);
                     float impact_boost = 0.35f + 0.30f * clamp(length(vb), 0.0f, 4.0f);
                     v_rel += n * (pen * impact_boost * ts);
@@ -152,13 +109,13 @@ kernel void update_grid(
             }
         }
 
-        // Solid 4-walled architectural pool boundaries (clean wave reflections off all 4 walls!)
+        // Solid 4-walled architectural pool boundaries
         if (fy <= POOL_FLOOR_Y + 0.5f && v.y < 0.0f) v.y = 0.0f;
         if (fy >= float(GRID_Y - 3) && v.y > 0.0f)   v.y = 0.0f;
-        if (fx <= wall_min_x + 0.5f && v.x < 0.0f)   v.x = 0.0f;
-        if (fx >= wall_max_x - 0.5f && v.x > 0.0f)   v.x = 0.0f;
-        if (fz <= wall_min_z + 0.5f && v.z < 0.0f)   v.z = 0.0f;
-        if (fz >= wall_max_z - 0.5f && v.z > 0.0f)   v.z = 0.0f;
+        if (fx <= POOL_MIN_X + 0.5f && v.x < 0.0f)   v.x = 0.0f;
+        if (fx >= POOL_MAX_X - 0.5f && v.x > 0.0f)   v.x = 0.0f;
+        if (fz <= POOL_MIN_Z + 0.5f && v.z < 0.0f)   v.z = 0.0f;
+        if (fz >= POOL_MAX_Z - 0.5f && v.z > 0.0f)   v.z = 0.0f;
 
         float vlen = length(v);
         if (vlen > 5.4f) v *= (5.4f / vlen);
@@ -218,12 +175,6 @@ inline void g2p_impl(
     float3 bin_center = float3(b * 6 + int3(3));
     bool near_bunny = (params.bunny_enabled > 0.5f) && (S > 1.0f) &&
                       (length(bin_center - bunny.pos_scale.xyz) < (0.72f * S + 9.0f));
-    bool has_pillars = (params.demo_id == DEMO_FOUNTAIN_PILLARS);
-    bool is_spheres  = (params.demo_id == DEMO_SPHERE_COLLISION);
-    float wall_min_x = is_spheres ? 10.0f : POOL_MIN_X;
-    float wall_max_x = is_spheres ? 182.0f : POOL_MAX_X;
-    float wall_min_z = is_spheres ? 10.0f : POOL_MIN_Z;
-    float wall_max_z = is_spheres ? 182.0f : POOL_MAX_Z;
 
     for (uint p = range.x + lid; p < range.y; p += 128u) {
         float3 pos = pos_buf[p].xyz;
@@ -319,30 +270,19 @@ inline void g2p_impl(
             }
         }
 
-        // Architectural pillar push-out for Demo 3
-        if (has_pillars) {
-            float sd_p = pillars_sdf(pos);
-            if (sd_p < 0.35f) {
-                float3 np = pillars_normal(pos);
-                pos += np * min(0.35f - sd_p, 1.0f);
-                float vn = dot(vel, np);
-                if (vn < 0.0f) vel -= 1.08f * vn * np;
-            }
-        }
-
         // Solid 4-walled architectural pool containment
-        if (pos.x < wall_min_x + 0.35f) {
-            pos.x = wall_min_x + 0.35f;
+        if (pos.x < POOL_MIN_X + 0.35f) {
+            pos.x = POOL_MIN_X + 0.35f;
             if (vel.x < 0.0f) vel.x *= -0.15f;
-        } else if (pos.x > wall_max_x - 0.35f) {
-            pos.x = wall_max_x - 0.35f;
+        } else if (pos.x > POOL_MAX_X - 0.35f) {
+            pos.x = POOL_MAX_X - 0.35f;
             if (vel.x > 0.0f) vel.x *= -0.15f;
         }
-        if (pos.z < wall_min_z + 0.35f) {
-            pos.z = wall_min_z + 0.35f;
+        if (pos.z < POOL_MIN_Z + 0.35f) {
+            pos.z = POOL_MIN_Z + 0.35f;
             if (vel.z < 0.0f) vel.z *= -0.15f;
-        } else if (pos.z > wall_max_z - 0.35f) {
-            pos.z = wall_max_z - 0.35f;
+        } else if (pos.z > POOL_MAX_Z - 0.35f) {
+            pos.z = POOL_MAX_Z - 0.35f;
             if (vel.z > 0.0f) vel.z *= -0.15f;
         }
         if (pos.y < POOL_FLOOR_Y + 0.35f) {

@@ -24,15 +24,6 @@ static simd_float4 quatFromAxisAngle(simd_float3 axis, float rad) {
     return simd_make_float4(a.x * s, a.y * s, a.z * s, std::cos(rad * 0.5f));
 }
 
-static simd_float4 quatMulCPU(simd_float4 a, simd_float4 b) {
-    return simd_make_float4(
-        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
-    );
-}
-
 MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, id<MTLTexture> bunnySdfTex)
     : bunnySdfTex_(bunnySdfTex) {
     for (int i = 0; i < 2; i++) {
@@ -84,65 +75,10 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, i
     g2pSub1PSO_       = makeSimPSO(device, library, @"g2p_sub1");
     updateBunnyPSO_   = makeSimPSO(device, library, @"update_bunny");
 
-    setDemo(DEMO_SPHERE_COLLISION);
-}
-
-const char* MLSMPMSimulator::demoName() const {
-    switch (demoId) {
-        case DEMO_SPHERE_COLLISION: return "Colliding Spheres";
-        case DEMO_BUNNY_POOL:       return "Bunny Pool Drop";
-        case DEMO_DOUBLE_DAM:       return "Double Dam Break";
-        case DEMO_FOUNTAIN_PILLARS: return "Fountain & Pillars";
-        case DEMO_BUNNY_TSUNAMI:    return "Bunny Tsunami";
-        default:                    return "Fluid Demo";
-    }
-}
-
-const char* MLSMPMSimulator::demoActionLabel() const {
-    switch (demoId) {
-        case DEMO_SPHERE_COLLISION: return "Collide Variant (Space)";
-        case DEMO_BUNNY_POOL:       return "Drop Bunny (Space)";
-        case DEMO_DOUBLE_DAM:       return "Break Dams (Space)";
-        case DEMO_FOUNTAIN_PILLARS: return "Geyser Surge (Space)";
-        case DEMO_BUNNY_TSUNAMI:    return "Launch Tsunami (Space)";
-        default:                    return "Action (Space)";
-    }
-}
-
-void MLSMPMSimulator::dropBunny(float heightY, float xOffset, float zOffset, bool randomTilt) {
-    dropCounter_++;
-    float yaw = 0.55f;
-    float tiltX = 0.14f;
-    float tiltZ = -0.10f;
-    float spinY = 0.08f;
-    if (randomTilt && dropCounter_ > 1) {
-        float k = (float)dropCounter_;
-        yaw   = std::fmod(k * 1.6180339f * 6.2831853f, 6.2831853f);
-        tiltX = std::sin(k * 2.3f) * 0.35f;
-        tiltZ = std::cos(k * 1.9f) * 0.35f;
-        spinY = std::sin(k * 3.1f) * 0.25f;
-    }
-
-    simd_float4 qy = quatFromAxisAngle(simd_make_float3(0.0f, 1.0f, 0.0f), yaw);
-    simd_float4 qx = quatFromAxisAngle(simd_make_float3(1.0f, 0.0f, 0.0f), tiltX);
-    simd_float4 qz = quatFromAxisAngle(simd_make_float3(0.0f, 0.0f, 1.0f), tiltZ);
-    simd_float4 q  = simd_normalize(quatMulCPU(qy, quatMulCPU(qx, qz)));
-
-    float px = std::clamp(POOL_CENTER_X + xOffset, POOL_MIN_X + 26.0f, POOL_MAX_X - 26.0f);
-    float pz = std::clamp(POOL_CENTER_Z + zOffset, POOL_MIN_Z + 26.0f, POOL_MAX_Z - 26.0f);
-    float py = std::clamp(heightY, POOL_WATER_Y + 14.0f, (float)GRID_Y - 16.0f);
-
-    BunnyState b = {};
-    b.pos_scale   = simd_make_float4(px, py, pz, BUNNY_SIZE);
-    b.quat        = q;
-    b.vel_density = simd_make_float4(0.0f, -0.6f, 0.0f, bunnyDensity);
-    b.omega_pad   = simd_make_float4(tiltZ * 0.25f, spinY, -tiltX * 0.25f, 0.0f);
-    b.metrics     = simd_make_float4(POOL_WATER_Y, 0.6f, 0.0f, 0.0f);
-    memcpy(bunnyBuf_.contents, &b, sizeof(b));
+    resetTsunami(DEFAULT_PARTICLES);
 }
 
 void MLSMPMSimulator::placeBunnyForTsunami() {
-    // Seated facing the oncoming tsunami wave (-X) in the shallow pool
     simd_float4 q = quatFromAxisAngle(simd_make_float3(0.0f, 1.0f, 0.0f), 0.18f);
     BunnyState b = {};
     b.pos_scale   = simd_make_float4(POOL_CENTER_X + 22.0f, POOL_FLOOR_Y + 16.5f, POOL_CENTER_Z, BUNNY_SIZE);
@@ -153,76 +89,16 @@ void MLSMPMSimulator::placeBunnyForTsunami() {
     memcpy(bunnyBuf_.contents, &b, sizeof(b));
 }
 
-void MLSMPMSimulator::resetBuffersForParticles(uint32_t newTarget) {
+void MLSMPMSimulator::resetTsunami(uint32_t newTarget) {
     targetParticles = std::clamp(newTarget, 100000u, (uint32_t)MAX_PARTICLES);
     numParticles = 0;
     bufIdx_ = 0;
     frameIndex_ = 0;
     framesSinceSort_ = 0;
-    dropCounter_ = 0;
     simTime = 0.0f;
     needsFullClear_ = true;
     sortPending_ = true;
-}
-
-void MLSMPMSimulator::setDemo(uint32_t newDemoId) {
-    demoId = newDemoId % 5u;
-    collisionVariant = 0;
-    jetPulse = 0.0f;
-    resetCurrentDemo();
-}
-
-void MLSMPMSimulator::resetCurrentDemo() {
-    switch (demoId) {
-        case DEMO_SPHERE_COLLISION:
-            bunnyEnabled = false;
-            resetBuffersForParticles(600000u);
-            break;
-        case DEMO_BUNNY_POOL:
-            bunnyEnabled = true;
-            resetBuffersForParticles(1700000u);
-            dropBunny(dropHeight, 0.0f, 0.0f, false);
-            break;
-        case DEMO_DOUBLE_DAM:
-            bunnyEnabled = false;
-            resetBuffersForParticles(1900000u);
-            break;
-        case DEMO_FOUNTAIN_PILLARS:
-            bunnyEnabled = false;
-            jetPulse = 0.75f;
-            resetBuffersForParticles(1320000u);
-            break;
-        case DEMO_BUNNY_TSUNAMI:
-            bunnyEnabled = true;
-            resetBuffersForParticles(1650000u);
-            placeBunnyForTsunami();
-            break;
-        default:
-            bunnyEnabled = false;
-            resetBuffersForParticles(780000u);
-            break;
-    }
-}
-
-void MLSMPMSimulator::triggerDemoAction() {
-    switch (demoId) {
-        case DEMO_SPHERE_COLLISION:
-            collisionVariant = (collisionVariant + 1u) % 3u;
-            resetBuffersForParticles(600000u);
-            break;
-        case DEMO_BUNNY_POOL:
-            dropBunny(dropHeight, 0.0f, 0.0f, true);
-            break;
-        case DEMO_DOUBLE_DAM:
-            resetCurrentDemo();
-            break;
-        case DEMO_FOUNTAIN_PILLARS:
-            jetPulse = 1.0f;
-            break;
-        case DEMO_BUNNY_TSUNAMI:
-            resetCurrentDemo();
-            break;
-    }
+    placeBunnyForTsunami();
 }
 
 BunnyState MLSMPMSimulator::readBunnyState() const {
@@ -239,19 +115,8 @@ void MLSMPMSimulator::step(
 ) {
     float ts = std::clamp(timeScale, 0.05f, 1.0f);
     float simDt = 0.20f * ts;
-    float dtClamped = std::min(deltaTime, 0.05f);
-    simTime += dtClamped * ts;
-    jetPulse = std::max(0.0f, jetPulse - dtClamped * 0.55f);
+    simTime += std::min(deltaTime, 0.05f) * ts;
     frameIndex_++;
-
-    // Demo 0 starts in ultra-low gravity so the colliding water spheres blossom into a giant mid-air glass disc,
-    // then smoothly ramps gravity up so the radial liquid sheet cascades down into the studio gallery basin.
-    float gravScale = 1.0f;
-    if (demoId == DEMO_SPHERE_COLLISION) {
-        float u = std::clamp((simTime - 1.15f) / 1.25f, 0.0f, 1.0f);
-        float s = u * u * (3.0f - 2.0f * u);
-        gravScale = 0.06f + 0.68f * s;
-    }
 
     uint32_t oldCount = numParticles;
     uint32_t newCount = targetParticles;
@@ -261,22 +126,18 @@ void MLSMPMSimulator::step(
     bool doSort = sortPending_ || (framesSinceSort_ >= sortInterval_);
 
     SimParams params = {};
-    params.particle_count    = newCount;
-    params.old_count         = oldCount;
-    params.frame_index       = frameIndex_;
-    params.slice_stride      = (oldCount == newCount) ? 8u : 1u;
-    params.num_b6            = NUM_B6;
-    params.num_b6_groups     = NUM_B6_GROUPS;
-    params.demo_id           = demoId;
-    params.collision_variant = collisionVariant;
-    params.sim_dt            = simDt;
-    params.time_scale        = ts;
-    params.sim_time          = simTime;
-    params.bunny_density     = bunnyDensity;
-    params.bunny_enabled     = bunnyEnabled ? 1.0f : 0.0f;
-    params.gravity_scale     = gravScale;
-    params.jet_pulse         = jetPulse;
-    params.water_clarity     = waterClarity;
+    params.particle_count = newCount;
+    params.old_count      = oldCount;
+    params.frame_index    = frameIndex_;
+    params.slice_stride   = (oldCount == newCount) ? 8u : 1u;
+    params.num_b6         = NUM_B6;
+    params.num_b6_groups  = NUM_B6_GROUPS;
+    params.sim_dt         = simDt;
+    params.time_scale     = ts;
+    params.sim_time       = simTime;
+    params.bunny_density  = bunnyDensity;
+    params.bunny_enabled  = 1.0f;
+    params.wave_surge     = waveSurge;
     memcpy(simParamsBuf_.contents, &params, sizeof(params));
 
     {
@@ -412,14 +273,12 @@ void MLSMPMSimulator::step(
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
-    if (bunnyEnabled) {
-        [enc setComputePipelineState:updateBunnyPSO_];
-        [enc setBuffer:bunnyBuf_ offset:0 atIndex:0];
-        [enc setBuffer:cellBuf_ offset:0 atIndex:1];
-        [enc setBuffer:simParamsBuf_ offset:0 atIndex:2];
-        [enc setTexture:bunnySdfTex_ atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    }
+    [enc setComputePipelineState:updateBunnyPSO_];
+    [enc setBuffer:bunnyBuf_ offset:0 atIndex:0];
+    [enc setBuffer:cellBuf_ offset:0 atIndex:1];
+    [enc setBuffer:simParamsBuf_ offset:0 atIndex:2];
+    [enc setTexture:bunnySdfTex_ atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
     if (onAfterCompute) onAfterCompute(enc, posBufs_[bufIdx_], newCount);
     [enc endEncoding];

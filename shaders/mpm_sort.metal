@@ -109,37 +109,6 @@ inline float3 spawn_box_stratified(
     );
 }
 
-inline float3 spawn_sphere_uniform(
-    uint idx,
-    uint count,
-    float3 center,
-    float radius,
-    uint p,
-    uint seed
-) {
-    // Stratified equal-volume spherical coordinates (exact uniform 3D density)
-    uint n = max(count, 1u);
-    uint nr = max(1u, uint(round(pow(float(n), 1.0f / 3.0f))));
-    uint nt = nr;
-    uint np = max(1u, (n + nr * nt - 1u) / (nr * nt));
-
-    uint ir = idx % nr;
-    uint it = (idx / nr) % nt;
-    uint ip = min(idx / (nr * nt), np - 1u);
-
-    float3 j = hash3_u01(p, seed);
-    float u = (float(ir) + 0.15f + 0.70f * j.x) / float(nr);
-    float v = (float(it) + 0.15f + 0.70f * j.y) / float(nt);
-    float w = (float(ip) + 0.15f + 0.70f * j.z) / float(np);
-
-    float r = radius * pow(clamp(u, 1e-5f, 1.0f), 1.0f / 3.0f);
-    float cos_t = 1.0f - 2.0f * clamp(v, 0.0f, 1.0f);
-    float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
-    float phi   = 6.2831853f * w;
-
-    return center + r * float3(sin_t * cos(phi), cos_t, sin_t * sin(phi));
-}
-
 inline float3 emit_or_guard_particle(
     uint p,
     device float4* pos_buf,
@@ -148,82 +117,29 @@ inline float3 emit_or_guard_particle(
     device half4* c47_buf,
     constant SimParams& params
 ) {
-    // Initial geometry fill for newly added particles [old_count, particle_count)
+    // Tsunami wave wall (73%) + shallow pool sheet (27%) for newly initialized particles
     if (p >= params.old_count) {
         uint count = max(params.particle_count - params.old_count, 1u);
         uint idx   = p - params.old_count;
-        uint seed  = params.frame_index + 17u + params.collision_variant * 131u;
+        uint seed  = params.frame_index + 17u;
 
-        float3 pos = float3(POOL_CENTER_X, POOL_WATER_Y, POOL_CENTER_Z);
+        float3 pos;
         float3 vel = float3(0.0f);
+        uint wall_c = (count * 73u) / 100u;
 
-        if (params.demo_id == DEMO_SPHERE_COLLISION) {
-            // Two crystal-clear spheres of water launching at each other in mid-air
-            uint half_c = count >> 1u;
-            bool is_right = (idx >= half_c);
-            uint local_i  = is_right ? (idx - half_c) : idx;
-            uint local_n  = is_right ? (count - half_c) : half_c;
-
-            uint variant = params.collision_variant % 3u;
-            float z_off = (variant == 1u) ? 10.5f : 0.0f;
-            float y_off = (variant == 1u) ? 3.0f  : 0.0f;
-            float spd   = (variant == 2u) ? 3.80f : ((variant == 1u) ? 3.20f : 3.05f);
-            float rad   = 30.5f;
-
-            float3 c_left  = float3(POOL_CENTER_X - 36.5f, 54.0f + y_off, POOL_CENTER_Z - z_off);
-            float3 c_right = float3(POOL_CENTER_X + 36.5f, 54.0f - y_off, POOL_CENTER_Z + z_off);
-            float3 center  = is_right ? c_right : c_left;
-
-            pos = spawn_sphere_uniform(local_i, local_n, center, rad, p, seed);
-            vel = is_right ? float3(-spd, 0.16f, -z_off * 0.015f)
-                           : float3( spd, 0.16f,  z_off * 0.015f);
-        } else if (params.demo_id == DEMO_DOUBLE_DAM) {
-            // Two towering water columns at opposite sides of the pool
-            uint half_c = count >> 1u;
-            bool is_right = (idx >= half_c);
-            uint local_i  = is_right ? (idx - half_c) : idx;
-            uint local_n  = is_right ? (count - half_c) : half_c;
-
-            float3 bmin = is_right ? float3(POOL_MAX_X - 38.8f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f)
-                                   : float3(POOL_MIN_X + 0.8f,  POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
-            float3 bmax = is_right ? float3(POOL_MAX_X - 0.8f,  POOL_FLOOR_Y + 66.8f, POOL_MAX_Z - 0.8f)
-                                   : float3(POOL_MIN_X + 38.8f, POOL_FLOOR_Y + 66.8f, POOL_MAX_Z - 0.8f);
-            pos = spawn_box_stratified(local_i, local_n, bmin, bmax, p, seed);
-            vel = is_right ? float3(-0.35f, 0.0f, 0.0f) : float3(0.35f, 0.0f, 0.0f);
-        } else if (params.demo_id == DEMO_FOUNTAIN_PILLARS) {
-            // Architectural pool surrounding 4 travertine columns & central geyser nozzle
+        if (idx < wall_c) {
             float3 bmin = float3(POOL_MIN_X + 0.8f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
-            float3 bmax = float3(POOL_MAX_X - 0.8f, POOL_FLOOR_Y + 23.0f, POOL_MAX_Z - 0.8f);
-            pos = spawn_box_stratified(idx, count, bmin, bmax, p, seed);
-            float sd = pillars_sdf(pos);
-            if (sd < 0.9f) {
-                float3 n = pillars_normal(pos);
-                pos += n * (1.2f - sd);
-                pos.x = clamp(pos.x, POOL_MIN_X + 1.0f, POOL_MAX_X - 1.0f);
-                pos.z = clamp(pos.z, POOL_MIN_Z + 1.0f, POOL_MAX_Z - 1.0f);
-                pos.y = clamp(pos.y, POOL_FLOOR_Y + 1.0f, float(GRID_Y - 6));
-            }
-        } else if (params.demo_id == DEMO_BUNNY_TSUNAMI) {
-            // Colossal oncoming tsunami wave wall (73%) + shallow pool floor sheet (27%)
-            uint wall_c = (count * 73u) / 100u;
-            if (idx < wall_c) {
-                float3 bmin = float3(POOL_MIN_X + 0.8f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
-                float3 bmax = float3(POOL_MIN_X + 48.0f, POOL_FLOOR_Y + 68.0f, POOL_MAX_Z - 0.8f);
-                pos = spawn_box_stratified(idx, wall_c, bmin, bmax, p, seed);
-                float h_frac = clamp((pos.y - POOL_FLOOR_Y) / 68.0f, 0.0f, 1.0f);
-                vel = float3(1.15f + 0.95f * h_frac, 0.0f, 0.0f);
-            } else {
-                uint rem_i = idx - wall_c;
-                uint rem_n = max(count - wall_c, 1u);
-                float3 bmin = float3(POOL_MIN_X + 48.0f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
-                float3 bmax = float3(POOL_MAX_X - 0.8f,  POOL_FLOOR_Y + 10.8f, POOL_MAX_Z - 0.8f);
-                pos = spawn_box_stratified(rem_i, rem_n, bmin, bmax, p, seed);
-            }
+            float3 bmax = float3(POOL_MIN_X + 48.0f, POOL_FLOOR_Y + 68.0f, POOL_MAX_Z - 0.8f);
+            pos = spawn_box_stratified(idx, wall_c, bmin, bmax, p, seed);
+            float h_frac = clamp((pos.y - POOL_FLOOR_Y) / 68.0f, 0.0f, 1.0f);
+            float surge  = max(0.5f, params.wave_surge);
+            vel = float3((1.15f + 0.95f * h_frac) * surge, 0.0f, 0.0f);
         } else {
-            // DEMO_BUNNY_POOL: Calm deep architectural pool
-            float3 bmin = float3(POOL_MIN_X + 0.8f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
-            float3 bmax = float3(POOL_MAX_X - 0.8f, POOL_WATER_Y - 0.2f, POOL_MAX_Z - 0.8f);
-            pos = spawn_box_stratified(idx, count, bmin, bmax, p, seed);
+            uint rem_i = idx - wall_c;
+            uint rem_n = max(count - wall_c, 1u);
+            float3 bmin = float3(POOL_MIN_X + 48.0f, POOL_FLOOR_Y + 0.8f, POOL_MIN_Z + 0.8f);
+            float3 bmax = float3(POOL_MAX_X - 0.8f,  POOL_FLOOR_Y + 10.8f, POOL_MAX_Z - 0.8f);
+            pos = spawn_box_stratified(rem_i, rem_n, bmin, bmax, p, seed);
         }
 
         pos_buf[p] = float4(pos, length(vel));

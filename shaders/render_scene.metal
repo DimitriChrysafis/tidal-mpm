@@ -59,29 +59,7 @@ inline float2 intersect_box(float3 ro, float3 rd, float3 bmin, float3 bmax) {
     return float2(max(tmin, 0.0f), tmax);
 }
 
-// Scene SDF per demo:
-// mat 0 = ceramic pool tile interior (or honed studio terrazzo in Demo 0)
-// mat 1 = warm travertine rim & outer shell
-// mat 2 = fluted travertine architectural columns (Demo 3)
-// mat 3 = dark brushed bronze central fountain nozzle (Demo 3)
-inline float2 scene_sdf(float3 p, int demo_id) {
-    if (demo_id == int(DEMO_SPHERE_COLLISION)) {
-        // Sleek low-profile architectural gallery plinth so mid-air colliding water spheres shine unobstructed
-        float3 c_out = float3(POOL_CENTER_X, 7.0f, POOL_CENTER_Z);
-        float3 h_out = float3(94.0f, 7.0f, 94.0f);
-        float d_outer = sd_box(p - c_out, h_out) - 0.45f;
-
-        float3 c_in = float3(POOL_CENTER_X, 16.0f, POOL_CENTER_Z);
-        float3 h_in = float3(86.0f, 8.0f, 86.0f); // floor at Y = 8.0, low rim at Y = 14.0
-        float d_cavity = sd_box(p - c_in, h_in);
-
-        float d = max(d_outer, -d_cavity);
-        bool is_floor = (p.y < 12.8f) &&
-                        (fabs(p.x - POOL_CENTER_X) < 86.5f) &&
-                        (fabs(p.z - POOL_CENTER_Z) < 86.5f);
-        return float2(d, is_floor ? 0.0f : 1.0f);
-    }
-
+inline float2 pool_sdf(float3 p) {
     // Full freestanding sunlit architectural swimming pool basin (Y in [0, 41], cavity Y >= 8)
     float3 c_out = float3(POOL_CENTER_X, 20.5f, POOL_CENTER_Z);
     float3 h_out = float3(90.0f, 20.5f, 90.0f);
@@ -100,51 +78,31 @@ inline float2 scene_sdf(float3 p, int demo_id) {
     bool is_interior = (p.y < 39.2f) &&
                        (fabs(p.x - POOL_CENTER_X) < 82.8f) &&
                        (fabs(p.z - POOL_CENTER_Z) < 82.8f);
-    float mat = is_interior ? 0.0f : 1.0f;
-
-    if (demo_id == int(DEMO_FOUNTAIN_PILLARS)) {
-        float3 q = float3(fabs(p.x - POOL_CENTER_X), p.y, fabs(p.z - POOL_CENTER_Z));
-        float d_col = sd_cyl_y(q - float3(40.0f, 30.0f, 40.0f), 9.5f, 22.0f) - 0.5f;
-        // Subtle architectural column capital & base rings
-        float d_cap = sd_cyl_y(q - float3(40.0f, 51.8f, 40.0f), 11.2f, 1.3f) - 0.35f;
-        float d_col_all = min(d_col, d_cap);
-        if (d_col_all < d) {
-            d = d_col_all;
-            mat = 2.0f;
-        }
-        float d_noz = sd_cyl_y(p - float3(POOL_CENTER_X, 11.5f, POOL_CENTER_Z), 11.0f, 3.5f) - 0.4f;
-        if (d_noz < d) {
-            d = d_noz;
-            mat = 3.0f;
-        }
-    }
-
-    return float2(d, mat);
+    return float2(d, is_interior ? 0.0f : 1.0f);
 }
 
-inline float3 scene_normal(float3 p, int demo_id) {
+inline float3 pool_normal(float3 p) {
     const float e = 0.08f;
     float3 k0 = float3( 1.0f, -1.0f, -1.0f);
     float3 k1 = float3(-1.0f, -1.0f,  1.0f);
     float3 k2 = float3(-1.0f,  1.0f, -1.0f);
     float3 k3 = float3( 1.0f,  1.0f,  1.0f);
     return normalize(
-        k0 * scene_sdf(p + k0 * e, demo_id).x +
-        k1 * scene_sdf(p + k1 * e, demo_id).x +
-        k2 * scene_sdf(p + k2 * e, demo_id).x +
-        k3 * scene_sdf(p + k3 * e, demo_id).x
+        k0 * pool_sdf(p + k0 * e).x +
+        k1 * pool_sdf(p + k1 * e).x +
+        k2 * pool_sdf(p + k2 * e).x +
+        k3 * pool_sdf(p + k3 * e).x
     );
 }
 
-inline float scene_soft_shadow(float3 ro, float3 rd, int demo_id) {
-    float max_y = (demo_id == int(DEMO_FOUNTAIN_PILLARS)) ? 56.0f : ((demo_id == int(DEMO_SPHERE_COLLISION)) ? 18.0f : 46.0f);
-    float2 hit = intersect_box(ro, rd, float3(0.0f, 0.0f, 0.0f), float3(192.0f, max_y, 192.0f));
+inline float pool_soft_shadow(float3 ro, float3 rd) {
+    float2 hit = intersect_box(ro, rd, float3(2.0f, 0.0f, 2.0f), float3(190.0f, 46.0f, 190.0f));
     if (hit.x >= hit.y || hit.y <= 1.0f || hit.x > 280.0f) return 1.0f;
     float res = 1.0f;
     float t = max(1.0f, hit.x);
     float tmax = min(280.0f, hit.y);
     for (int i = 0; i < 20; i++) {
-        float h = scene_sdf(ro + rd * t, demo_id).x;
+        float h = pool_sdf(ro + rd * t).x;
         if (h < 0.06f) return 0.34f;
         res = min(res, 7.5f * h / t);
         t += clamp(h, 1.2f, 22.0f);
@@ -168,20 +126,18 @@ fragment SceneFragOut fs_scene_opaque(
     float3 ro = u.inv_view[3].xyz;
     float3 rd = normalize((u.inv_view * float4(view_dir, 0.0f)).xyz);
 
-    int demo_id = int(round(u.render_flags.z));
     float3 sun_dir = rotated_sun_dir(u.light_params);
     float3 fill_dir = normalize(float3(-0.62f, 0.45f, -0.64f));
 
-    float box_top = (demo_id == int(DEMO_FOUNTAIN_PILLARS)) ? 55.0f : ((demo_id == int(DEMO_SPHERE_COLLISION)) ? 16.0f : 44.0f);
-    float2 hb = intersect_box(ro, rd, float3(1.0f, 0.0f, 1.0f), float3(191.0f, box_top, 191.0f));
+    float2 hb = intersect_box(ro, rd, float3(3.0f, 0.0f, 3.0f), float3(189.0f, 44.0f, 189.0f));
     float best_t = 1e5f;
     bool hit_geo = false;
     float hit_mat = 0.0f;
 
     if (hb.x < hb.y && hb.y > 0.0f) {
         float t = hb.x;
-        for (int i = 0; i < 84; i++) {
-            float2 h = scene_sdf(ro + rd * t, demo_id);
+        for (int i = 0; i < 76; i++) {
+            float2 h = pool_sdf(ro + rd * t);
             if (h.x < 0.05f) {
                 best_t = t;
                 hit_geo = true;
@@ -214,81 +170,46 @@ fragment SceneFragOut fs_scene_opaque(
     float3 col;
     if (hit_floor) {
         float3 sky = studio_sky(rd, sun_dir);
-        float sh = scene_soft_shadow(p + float3(0.0f, 0.3f, 0.0f), sun_dir, demo_id);
+        float sh = pool_soft_shadow(p + float3(0.0f, 0.3f, 0.0f), sun_dir);
         float3 lit = float3(0.88f, 0.90f, 0.93f) * (0.72f + 0.28f * sh);
         float fog = clamp(1.0f - exp(-best_t * 0.0013f), 0.0f, 0.92f);
         col = mix(lit, sky, fog);
     } else {
-        float3 n = scene_normal(p, demo_id);
+        float3 n = pool_normal(p);
         float3 albedo;
         float spec_pow = 48.0f;
         float spec_amt = 0.20f;
         float env_amt  = 0.06f;
 
         if (hit_mat < 0.5f) {
-            if (demo_id == int(DEMO_SPHERE_COLLISION)) {
-                // Sleek architectural dark-slate terrazzo gallery basin so crystal water spheres refract dramatically
-                float tile_sz = 16.0f;
-                float2 cell_f = fract(p.xz / tile_sz);
-                float seam = smoothstep(0.032f, 0.012f, min(min(cell_f.x, 1.0f - cell_f.x), min(cell_f.y, 1.0f - cell_f.y)));
-                float r_cen = length(p.xz - float2(POOL_CENTER_X, POOL_CENTER_Z));
-                float ring1 = smoothstep(1.2f, 0.45f, fabs(r_cen - 34.0f));
-                float ring2 = smoothstep(1.0f, 0.35f, fabs(r_cen - 62.0f));
-                float soft_drop = 1.0f - 0.24f * exp(-(r_cen * r_cen) / (44.0f * 44.0f));
-                float3 stone = float3(0.46f, 0.51f, 0.57f) * soft_drop;
-                float3 line_col = float3(0.66f, 0.71f, 0.77f);
-                albedo = mix(stone, line_col, max(seam * 0.42f, max(ring1, ring2) * 0.48f));
-                spec_pow = 84.0f;
-                spec_amt = 0.28f;
-                env_amt  = 0.12f;
-            } else {
-                // Crisp architectural swimming-pool ceramic mosaic tiles
-                float tile_sz = 10.25f;
-                float2 tuv = (fabs(n.y) > 0.6f) ? p.xz : ((fabs(n.x) > 0.6f) ? p.zy : p.xy);
-                float2 cell_f = fract(tuv / tile_sz);
-                float grout = smoothstep(0.045f, 0.018f, min(min(cell_f.x, 1.0f - cell_f.x), min(cell_f.y, 1.0f - cell_f.y)));
-                float2 cid = floor(tuv / tile_sz);
-                float shade_var = 0.95f + 0.07f * fract(sin(dot(cid, float2(12.9898f, 78.233f))) * 43758.5453f);
-                float3 tile_col = float3(0.56f, 0.73f, 0.80f) * shade_var;
-                float3 grout_col = float3(0.32f, 0.45f, 0.52f);
-                albedo = mix(tile_col, grout_col, grout * 0.72f);
-                if (fabs(n.y) > 0.6f) {
-                    float2 dcen = fabs(p.xz - float2(POOL_CENTER_X, POOL_CENTER_Z));
-                    float cross_mark = max(
-                        smoothstep(2.0f, 1.2f, dcen.x) * smoothstep(14.0f, 12.0f, dcen.y),
-                        smoothstep(2.0f, 1.2f, dcen.y) * smoothstep(14.0f, 12.0f, dcen.x)
-                    );
-                    albedo = mix(albedo, float3(0.18f, 0.35f, 0.46f), cross_mark * 0.50f);
-                }
-                spec_pow = 64.0f;
-                spec_amt = 0.24f;
-                env_amt  = 0.09f;
+            float tile_sz = 10.25f;
+            float2 tuv = (fabs(n.y) > 0.6f) ? p.xz : ((fabs(n.x) > 0.6f) ? p.zy : p.xy);
+            float2 cell_f = fract(tuv / tile_sz);
+            float grout = smoothstep(0.045f, 0.018f, min(min(cell_f.x, 1.0f - cell_f.x), min(cell_f.y, 1.0f - cell_f.y)));
+            float2 cid = floor(tuv / tile_sz);
+            float shade_var = 0.95f + 0.07f * fract(sin(dot(cid, float2(12.9898f, 78.233f))) * 43758.5453f);
+            float3 tile_col = float3(0.56f, 0.73f, 0.80f) * shade_var;
+            float3 grout_col = float3(0.32f, 0.45f, 0.52f);
+            albedo = mix(tile_col, grout_col, grout * 0.72f);
+            if (fabs(n.y) > 0.6f) {
+                float2 dcen = fabs(p.xz - float2(POOL_CENTER_X, POOL_CENTER_Z));
+                float cross_mark = max(
+                    smoothstep(2.0f, 1.2f, dcen.x) * smoothstep(14.0f, 12.0f, dcen.y),
+                    smoothstep(2.0f, 1.2f, dcen.y) * smoothstep(14.0f, 12.0f, dcen.x)
+                );
+                albedo = mix(albedo, float3(0.18f, 0.35f, 0.46f), cross_mark * 0.50f);
             }
-        } else if (hit_mat < 1.5f) {
-            // Warm architectural white travertine / limestone pool rim & outer shell
+            spec_pow = 64.0f;
+            spec_amt = 0.24f;
+            env_amt  = 0.09f;
+        } else {
             float grain = 0.97f + 0.03f * sin(p.x * 0.18f + sin(p.z * 0.15f + p.y * 0.25f));
             albedo = float3(0.89f, 0.87f, 0.84f) * grain;
-        } else if (hit_mat < 2.5f) {
-            // Fluted warm Roman travertine columns (fluting strictly on vertical shaft, smooth honed top cap)
-            float2 qxz = float2(fabs(p.x - POOL_CENTER_X) - 40.0f, fabs(p.z - POOL_CENTER_Z) - 40.0f);
-            float ang = atan2(qxz.y, qxz.x);
-            float side_mask = 1.0f - smoothstep(0.45f, 0.80f, fabs(n.y));
-            float flute = 1.0f - side_mask * (0.045f - 0.045f * cos(ang * 16.0f));
-            float veins = 0.97f + 0.03f * sin(p.y * 0.42f + sin(p.x * 0.14f + p.z * 0.14f));
-            albedo = float3(0.89f, 0.85f, 0.79f) * flute * veins;
-            spec_pow = 42.0f;
-            spec_amt = 0.20f;
-        } else {
-            // Dark brushed patinated bronze central fountain nozzle (Demo 3)
-            albedo = float3(0.24f, 0.22f, 0.19f);
-            spec_pow = 96.0f;
-            spec_amt = 0.55f;
-            env_amt  = 0.18f;
         }
 
         float diff_a = max(dot(n, sun_dir), 0.0f);
         float diff_b = max(dot(n, fill_dir), 0.0f);
-        float sh = (diff_a > 0.02f) ? scene_soft_shadow(p + n * 0.35f, sun_dir, demo_id) : 1.0f;
+        float sh = (diff_a > 0.02f) ? pool_soft_shadow(p + n * 0.35f, sun_dir) : 1.0f;
         float3 vdir = -rd;
         float3 h_vec = normalize(sun_dir + vdir);
         float spec = pow(max(dot(n, h_vec), 0.0f), spec_pow) * spec_amt * sh;

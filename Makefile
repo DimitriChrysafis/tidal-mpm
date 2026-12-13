@@ -16,7 +16,7 @@ AIRS := $(patsubst shaders/%.metal,build/%.air,$(SHADERS))
 
 .PHONY: all clean run
 
-all: build/mls-npm build/shaders.metallib
+all: build/tidal-mpm build/shaders.metallib
 
 build:
 	mkdir -p build
@@ -24,7 +24,7 @@ build:
 build/%.o: src/%.mm src/shared_types.h | build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-build/mls-npm: $(OBJS)
+build/tidal-mpm: $(OBJS)
 	$(CXX) $(CXXFLAGS) $(OBJS) $(LDFLAGS) -o $@
 
 build/%.air: shaders/%.metal shaders/common.metal src/shared_types.h | build
@@ -34,7 +34,7 @@ build/shaders.metallib: $(AIRS)
 	$(METALLIB) $(AIRS) -o $@
 
 run: all
-	./build/mls-npm
+	./build/tidal-mpm
 
 clean:
 	rm -rf build

@@ -39,7 +39,7 @@ using namespace metal;
 #define NUM_B6_GROUPS 20
 
 #define MAX_PARTICLES 2500000
-#define DEFAULT_PARTICLES 1850000
+#define DEFAULT_PARTICLES 1650000
 
 // Large square architectural pool inside 192 x 120 x 192 domain
 #define POOL_MIN_X 14.0f
@@ -53,13 +53,6 @@ using namespace metal;
 #define POOL_FLOOR_Y 8.0f
 #define POOL_WATER_Y 36.0f
 #define POOL_WALL_TOP_Y 41.0f
-
-// Demo IDs
-#define DEMO_SPHERE_COLLISION 0u
-#define DEMO_BUNNY_POOL       1u
-#define DEMO_DOUBLE_DAM       2u
-#define DEMO_FOUNTAIN_PILLARS 3u
-#define DEMO_BUNNY_TSUNAMI    4u
 
 // Stanford Bunny physical size & 3D SDF half-extent
 #define BUNNY_SIZE 34.0f
@@ -87,8 +80,8 @@ struct SimParams {
 
     uint32_t num_b6;
     uint32_t num_b6_groups;
-    uint32_t demo_id;
-    uint32_t collision_variant; // varies impact angle/offset on Space press
+    uint32_t pad0;
+    uint32_t pad1;
 
     float sim_dt;
     float time_scale;
@@ -96,9 +89,9 @@ struct SimParams {
     float bunny_density;
 
     float bunny_enabled;
-    float gravity_scale;       // 0.08..1.0 (low-G midair bloom in sphere collision!)
-    float jet_pulse;           // decaying geyser / wave surge boost [0..1]
-    float water_clarity;       // 0.5..1.5 optical tint tuning
+    float wave_surge;
+    float pad2;
+    float pad3;
 };
 
 struct RenderUniforms {
@@ -113,7 +106,7 @@ struct RenderUniforms {
 
     SHARED_FLOAT4 camera_pos_time; // xyz = camera world pos, w = sim_time
     SHARED_FLOAT4 light_params;    // x = intensity, y = rim, z = cos(lightAngle), w = sin(lightAngle)
-    SHARED_FLOAT4 render_flags;    // x = fluid_mode, y = bunny_material, z = demo_id, w = pool_wall_height
+    SHARED_FLOAT4 render_flags;    // x = fluid_mode, y = bunny_material, z = 0, w = 0
 };
 
 struct CullParams {
