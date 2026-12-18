@@ -664,8 +664,7 @@ fragment float4 fs_ssfr_composite(
     float light_int = u.light_params.x;
     float rim_glow  = u.light_params.y;
     float ca = u.light_params.z, sa = u.light_params.w;
-    float3 base_sun = normalize(float3(0.48f, 0.68f, 0.44f));
-    float3 sun_dir = normalize(float3(base_sun.x * ca - base_sun.z * sa, base_sun.y, base_sun.x * sa + base_sun.z * ca));
+    float3 sun_dir = env_sun_dir(u.light_params);
     float3 fill_dir = normalize(float3(-0.62f * ca + 0.64f * sa, 0.45f, -0.62f * sa - 0.64f * ca));
 
     // =========================================================================

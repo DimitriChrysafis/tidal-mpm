@@ -2,7 +2,7 @@
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
 #include "shared_types.h"
-#include "alps_terrain.h"
+#include "env_map.h"
 #include <vector>
 
 class FluidRenderer {
@@ -11,7 +11,7 @@ public:
 
     FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPixelFormat colorFormat,
                   const std::vector<MeshVertex>& bunnyVerts,
-                  const AlpsTerrainAssets& alps);
+                  const EnvironmentAssets& env);
 
     void resize(uint32_t width, uint32_t height);
 
@@ -33,7 +33,7 @@ public:
 
 private:
     void allocateTargets(uint32_t w, uint32_t h);
-    void bakeAlpsCubemap(id<MTLLibrary> library);
+    void bakeEnvCubemap(id<MTLLibrary> library);
 
     id<MTLDevice> device_;
     MTLPixelFormat colorFormat_;
@@ -50,15 +50,14 @@ private:
     id<MTLBuffer> bunnyVertBuf_;
     uint32_t bunnyVertCount_ = 0;
 
-    // 3D Swiss Alps terrain & baked 512x512x6 environment cubemap
-    AlpsTerrainAssets alps_;
+    // HDRI backdrop & baked 1024x1024x6 reflection cubemap
+    EnvironmentAssets env_;
     id<MTLTexture> alpsEnvCube_ = nil;
 
     // Compute pipelines
     id<MTLComputePipelineState> markPSO_;
     id<MTLComputePipelineState> buildCoarsePSO_;
     id<MTLComputePipelineState> preparePSO_;
-    id<MTLComputePipelineState> cloudsPSO_;
     id<MTLComputePipelineState> smoothH2PSO_;
     id<MTLComputePipelineState> smoothV2PSO_;
     id<MTLComputePipelineState> smoothFineFusedPSO_;
@@ -70,9 +69,7 @@ private:
 
     // Render pipelines
     id<MTLRenderPipelineState> scenePSO_;
-    id<MTLRenderPipelineState> alpsPSO_;
     id<MTLRenderPipelineState> bunnyPSO_;
-    id<MTLRenderPipelineState> cloudsCompPSO_;
     id<MTLRenderPipelineState> spherePSO_;
     id<MTLRenderPipelineState> fluidDepthPSO_;
     id<MTLRenderPipelineState> fluidThickPSO_;
@@ -87,7 +84,6 @@ private:
     // Offscreen targets (Linear HDR RGBA16Float + Memoryless Depth on Apple9)
     id<MTLTexture> bgColorTex_ = nil;
     id<MTLTexture> hdrColorTex_ = nil;
-    id<MTLTexture> cloudTex_ = nil;
     id<MTLTexture> bgDepthTex_ = nil;
     id<MTLTexture> fluidDepthA_ = nil;
     id<MTLTexture> fluidDepthB_ = nil;

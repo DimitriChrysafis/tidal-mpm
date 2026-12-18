@@ -8,7 +8,7 @@
 
 #include "shared_types.h"
 #include "bunny_mesh.h"
-#include "alps_terrain.h"
+#include "env_map.h"
 #include "camera.h"
 #include "simulator.h"
 #include "renderer.h"
@@ -116,9 +116,9 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
 static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const std::string& outDir) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     BunnyAssets assets = loadStanfordBunnyAssets(device);
-    AlpsTerrainAssets alps = loadSwissAlpsTerrain(device);
+    EnvironmentAssets env = loadEnvironment(device, queue);
     MLSMPMSimulator sim(device, library, assets.sdfTexture);
-    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, alps);
+    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, env);
 
     const uint32_t W = 1600, H = 1000;
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -294,9 +294,9 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _inFlightSem = dispatch_semaphore_create(FluidRenderer::kMaxInFlight);
     _frameSlot = 0;
     BunnyAssets assets = loadStanfordBunnyAssets(_device);
-    AlpsTerrainAssets alps = loadSwissAlpsTerrain(_device);
+    EnvironmentAssets env = loadEnvironment(_device, _queue);
     _sim = std::make_unique<MLSMPMSimulator>(_device, library, assets.sdfTexture);
-    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, alps);
+    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, env);
 
     _fluidMode = true;
     _paused = false;

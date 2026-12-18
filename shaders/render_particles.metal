@@ -358,9 +358,7 @@ fragment SphereFsOut fs_sphere(
     float3 world_pos = (u.inv_view * float4(vp, 1.0f)).xyz;
     float3 v_world = normalize(u.camera_pos_time.xyz - world_pos);
 
-    float ca = u.light_params.z, sa = u.light_params.w;
-    float3 base_sun = normalize(float3(0.48f, 0.68f, 0.44f));
-    float3 sun_dir = normalize(float3(base_sun.x * ca - base_sun.z * sa, base_sun.y, base_sun.x * sa + base_sun.z * ca));
+    float3 sun_dir = env_sun_dir(u.light_params);
 
     float ndv = clamp(dot(n_world, v_world), 0.001f, 1.0f);
     float ndl = max(dot(n_world, sun_dir), 0.0f);

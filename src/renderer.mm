@@ -41,8 +41,8 @@ static simd_float4x4 makeCubeView(simd_float3 eye, simd_float3 dir, simd_float3 
 
 FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPixelFormat colorFormat,
                              const std::vector<MeshVertex>& bunnyVerts,
-                             const AlpsTerrainAssets& alps)
-    : device_(device), colorFormat_(colorFormat), alps_(alps) {
+                             const EnvironmentAssets& env)
+    : device_(device), colorFormat_(colorFormat), env_(env) {
     for (uint32_t i = 0; i < kMaxInFlight; i++) {
         uniformBufs_[i]    = [device newBufferWithLength:sizeof(RenderUniforms) options:MTLResourceStorageModeShared];
         cullParamsBufs_[i] = [device newBufferWithLength:sizeof(CullParams) options:MTLResourceStorageModeShared];
@@ -68,7 +68,6 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
     markPSO_            = makeComputePSO(device, library, @"mark_spheres");
     buildCoarsePSO_     = makeComputePSO(device, library, @"build_coarse");
     preparePSO_         = makeComputePSO(device, library, @"prepare_spheres");
-    cloudsPSO_          = makeComputePSO(device, library, @"cs_clouds");
     smoothH2PSO_        = makeComputePSO(device, library, @"ssfr_smooth_h2");
     smoothV2PSO_        = makeComputePSO(device, library, @"ssfr_smooth_v2");
     smoothFineFusedPSO_ = makeComputePSO(device, library, @"ssfr_smooth_fine_fused");
@@ -95,7 +94,7 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
     NSError* err = nil;
     const MTLPixelFormat hdrFmt = MTLPixelFormatRGBA16Float;
 
-    // 1. Scene background open alpine sky (Linear HDR)
+    // 1. HDRI backdrop (Linear HDR)
     {
         MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
         rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
@@ -104,35 +103,6 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
         scenePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
         if (err) fprintf(stderr, "scenePSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-
-    // 1b. Real 3D Swiss Alps terrain mesh pipeline (Linear HDR)
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_alps"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_alps"];
-        rpd.colorAttachments[0].pixelFormat = hdrFmt;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        alpsPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "alpsPSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-
-    // 1c. 3D Volumetric Cloud Sea premultiplied-alpha composite (Linear HDR)
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_clouds_composite"];
-        rpd.colorAttachments[0].pixelFormat = hdrFmt;
-        rpd.colorAttachments[0].blendingEnabled = YES;
-        rpd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-        rpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-        rpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        rpd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-        rpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-        rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        cloudsCompPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "cloudsCompPSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
     // 2. Canonical 69k-triangle Stanford Bunny PBR pipeline (Linear HDR)
@@ -208,17 +178,18 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         if (err) fprintf(stderr, "tonemapPSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
-    bakeAlpsCubemap(library);
+    bakeEnvCubemap(library);
 }
 
-void FluidRenderer::bakeAlpsCubemap(id<MTLLibrary> library) {
-    constexpr uint32_t CUBE_SZ = 512;
+void FluidRenderer::bakeEnvCubemap(id<MTLLibrary> library) {
+    constexpr uint32_t CUBE_SZ = 1024;
     MTLTextureDescriptor* cd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                      size:CUBE_SZ
                                                                                 mipmapped:YES];
     cd.storageMode = MTLStorageModePrivate;
     cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     alpsEnvCube_ = [device_ newTextureWithDescriptor:cd];
+    if (!env_.backdrop || !env_.radiance) return;
 
     MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                                   width:CUBE_SZ
@@ -229,23 +200,15 @@ void FluidRenderer::bakeAlpsCubemap(id<MTLLibrary> library) {
     id<MTLTexture> cubeDepth = [device_ newTextureWithDescriptor:dd];
 
     NSError* err = nil;
-    id<MTLRenderPipelineState> bakeScenePSO = nil;
-    id<MTLRenderPipelineState> bakeAlpsPSO  = nil;
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_scene_opaque"];
-        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        bakeScenePSO = [device_ newRenderPipelineStateWithDescriptor:rpd error:&err];
-    }
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_alps"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_alps"];
-        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        bakeAlpsPSO = [device_ newRenderPipelineStateWithDescriptor:rpd error:&err];
+    MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
+    rpd.fragmentFunction = [library newFunctionWithName:@"fs_scene_opaque"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLRenderPipelineState> bakePSO = [device_ newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!bakePSO) {
+        fprintf(stderr, "Cubemap bake PSO failed: %s\n", err.localizedDescription.UTF8String);
+        return;
     }
 
     struct FaceBasis { simd_float3 dir, right, up; };
@@ -258,7 +221,7 @@ void FluidRenderer::bakeAlpsCubemap(id<MTLLibrary> library) {
         { simd_make_float3( 0, 0,-1), simd_make_float3(-1, 0, 0), simd_make_float3( 0, 1, 0) }, // -Z
     };
 
-    simd_float3 eye = simd_make_float3(POOL_CENTER_X, POOL_WATER_Y + 8.0f, POOL_CENTER_Z);
+    simd_float3 eye = simd_make_float3(0.0f, 0.0f, 0.0f);
     simd_float4x4 proj = makeCubePerspective(0.5f, 7500.0f);
     simd_float4x4 invProj = simd_inverse(proj);
 
@@ -274,43 +237,26 @@ void FluidRenderer::bakeAlpsCubemap(id<MTLLibrary> library) {
         u.inv_proj        = invProj;
         u.view            = view;
         u.inv_view        = simd_inverse(view);
-        u.camera_pos_time = simd_make_float4(eye.x, eye.y, eye.z, 0.0f);
         u.light_params    = simd_make_float4(1.0f, 0.35f, 1.0f, 0.0f);
-        u.render_flags    = simd_make_float4(1.0f, 0.0f, 1.0f, 0.0f); // z=1 -> bake mode (no clouds/sun disc)
+        u.render_flags    = simd_make_float4(1.0f, 0.0f, 1.0f, 0.0f); // z=1 -> bake mode
         memcpy((uint8_t*)tmpU.contents + f * sizeof(RenderUniforms), &u, sizeof(RenderUniforms));
 
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = alpsEnvCube_;
-        rpd.colorAttachments[0].slice = f;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.depthAttachment.texture = cubeDepth;
-        rpd.depthAttachment.loadAction = MTLLoadActionClear;
-        rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
-        rpd.depthAttachment.clearDepth = 1.0;
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = alpsEnvCube_;
+        pass.colorAttachments[0].slice = f;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.depthAttachment.texture = cubeDepth;
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
 
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-        NSUInteger uOff = f * sizeof(RenderUniforms);
-
-        [enc setRenderPipelineState:bakeScenePSO];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:bakePSO];
         [enc setDepthStencilState:depthAlwaysWrite_];
-        [enc setFragmentBuffer:tmpU offset:uOff atIndex:0];
+        [enc setFragmentBuffer:tmpU offset:f * sizeof(RenderUniforms) atIndex:0];
+        [enc setFragmentTexture:env_.backdrop atIndex:0];
+        [enc setFragmentTexture:env_.radiance atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-        if (alps_.indexCount > 0 && alps_.vertexBuffer && alps_.indexBuffer) {
-            [enc setRenderPipelineState:bakeAlpsPSO];
-            [enc setDepthStencilState:depthLessWrite_];
-            [enc setCullMode:MTLCullModeNone];
-            [enc setVertexBuffer:alps_.vertexBuffer offset:0 atIndex:0];
-            [enc setVertexBuffer:tmpU offset:uOff atIndex:1];
-            [enc setFragmentBuffer:tmpU offset:uOff atIndex:1];
-            [enc setFragmentTexture:alps_.detailTex atIndex:0];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                            indexCount:alps_.indexCount
-                             indexType:MTLIndexTypeUInt32
-                           indexBuffer:alps_.indexBuffer
-                     indexBufferOffset:0];
-        }
         [enc endEncoding];
     }
 
@@ -347,7 +293,6 @@ void FluidRenderer::allocateTargets(uint32_t w, uint32_t h) {
 
     bgColorTex_   = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
     hdrColorTex_  = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
-    cloudTex_     = makeTex(MTLPixelFormatRGBA16Float, hw, hh, rwTex);
     bgDepthTex_   = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, rtRead);
     fluidDepthA_  = makeTex(MTLPixelFormatRG32Float, texW_, texH_, rtRead | MTLTextureUsageShaderWrite);
     fluidDepthB_  = makeTex(MTLPixelFormatRG32Float, texW_, texH_, rwTex);
@@ -437,28 +382,13 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
     resize(dw, dh);
     id<MTLBuffer> uBuf = uniformBufs_[frameSlot % kMaxInFlight];
 
-    auto drawSceneAndAlps = [&](id<MTLRenderCommandEncoder> enc) {
+    auto drawScene = [&](id<MTLRenderCommandEncoder> enc) {
         [enc setRenderPipelineState:scenePSO_];
         [enc setDepthStencilState:depthAlwaysWrite_];
         [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
+        [enc setFragmentTexture:env_.backdrop atIndex:0];
+        [enc setFragmentTexture:env_.radiance atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-        if (alps_.indexCount > 0 && alps_.vertexBuffer && alps_.indexBuffer) {
-            [enc setRenderPipelineState:alpsPSO_];
-            [enc setDepthStencilState:depthLessWrite_];
-            [enc setCullMode:MTLCullModeBack];
-            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-            [enc setVertexBuffer:alps_.vertexBuffer offset:0 atIndex:0];
-            [enc setVertexBuffer:uBuf offset:0 atIndex:1];
-            [enc setFragmentBuffer:uBuf offset:0 atIndex:1];
-            [enc setFragmentTexture:alps_.detailTex atIndex:0];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                            indexCount:alps_.indexCount
-                             indexType:MTLIndexTypeUInt32
-                           indexBuffer:alps_.indexBuffer
-                     indexBufferOffset:0];
-            [enc setCullMode:MTLCullModeNone];
-        }
 
         if (drawBunny && bunnyVertCount_ > 0) {
             [enc setRenderPipelineState:bunnyPSO_];
@@ -473,19 +403,6 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:bunnyVertCount_];
             [enc setCullMode:MTLCullModeNone];
         }
-    };
-
-    auto runCloudsCompute = [&]() {
-        id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-        uint32_t hw = (uint32_t)cloudTex_.width;
-        uint32_t hh = (uint32_t)cloudTex_.height;
-        [cenc setComputePipelineState:cloudsPSO_];
-        [cenc setTexture:cloudTex_ atIndex:0];
-        [cenc setTexture:bgDepthTex_ atIndex:1];
-        [cenc setBuffer:uBuf offset:0 atIndex:0];
-        [cenc dispatchThreadgroups:MTLSizeMake((hw + 15u) / 16u, (hh + 15u) / 16u, 1)
-             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        [cenc endEncoding];
     };
 
     auto runBloomAndTonemap = [&](id<MTLTexture> hdrSrc) {
@@ -545,7 +462,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
     };
 
     if (!fluidMode || numParticles == 0) {
-        // Pass 1: Sky + 3D Alps + Stanford Bunny into HDR buffer
+        // Single pass: HDRI backdrop + Stanford Bunny + PBR particle droplets
         {
             MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
             rpd.colorAttachments[0].texture = hdrColorTex_;
@@ -553,32 +470,11 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
             rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
             rpd.depthAttachment.texture = bgDepthTex_;
             rpd.depthAttachment.loadAction = MTLLoadActionClear;
-            rpd.depthAttachment.storeAction = MTLStoreActionStore;
+            rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
             rpd.depthAttachment.clearDepth = 1.0;
 
             id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-            drawSceneAndAlps(enc);
-            [enc endEncoding];
-        }
-
-        runCloudsCompute();
-
-        // Pass 2: Blend 3D Cloud Sea + Draw PBR Particle Droplets
-        {
-            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = hdrColorTex_;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            rpd.depthAttachment.texture = bgDepthTex_;
-            rpd.depthAttachment.loadAction = MTLLoadActionLoad;
-            rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
-
-            id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-            [enc setRenderPipelineState:cloudsCompPSO_];
-            [enc setDepthStencilState:depthDisabled_];
-            [enc setFragmentTexture:cloudTex_ atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
+            drawScene(enc);
             if (numParticles > 0) {
                 [enc setRenderPipelineState:spherePSO_];
                 [enc setDepthStencilState:depthLessWrite_];
@@ -595,7 +491,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         return;
     }
 
-    // Pass 1: High-Altitude Alpine Sky + Real 3D Swiss Alps + Stanford Bunny (Linear HDR)
+    // Pass 1: HDRI backdrop + Stanford Bunny (Linear HDR)
     {
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = bgColorTex_;
@@ -607,26 +503,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         rpd.depthAttachment.clearDepth = 1.0;
 
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-        drawSceneAndAlps(enc);
-        [enc endEncoding];
-    }
-
-    // Pass 1b + 1c: Half-Res Depth-Occluded 3D Volumetric Cloud Sea (below & above floating water!)
-    runCloudsCompute();
-    {
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = bgColorTex_;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.depthAttachment.texture = bgDepthTex_;
-        rpd.depthAttachment.loadAction = MTLLoadActionLoad;
-        rpd.depthAttachment.storeAction = MTLStoreActionStore;
-
-        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-        [enc setRenderPipelineState:cloudsCompPSO_];
-        [enc setDepthStencilState:depthDisabled_];
-        [enc setFragmentTexture:cloudTex_ atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        drawScene(enc);
         [enc endEncoding];
     }
 

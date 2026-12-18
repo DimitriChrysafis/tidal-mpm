@@ -127,11 +127,6 @@ struct MeshVertex {
     SHARED_FLOAT4 normal;
 };
 
-struct AlpsVertex {
-    SHARED_FLOAT4 pos_elev;  // xyz = world position, w = real elevation in meters
-    SHARED_FLOAT4 nrm_uv;    // xyz = world normal, w = unused/apron
-};
-
 struct DrawIndirectArgs {
     uint32_t vertexCount;
     uint32_t instanceCount;

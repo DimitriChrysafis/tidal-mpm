@@ -6,7 +6,7 @@ CXXFLAGS := -std=c++20 -ObjC++ -O3 -ffast-math -fobjc-arc -Wall -Wextra -Wno-unu
 LDFLAGS := -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore -framework Foundation -framework ImageIO -framework UniformTypeIdentifiers
 METALFLAGS := -std=metal3.1 -O3 -ffast-math -Isrc
 
-SRCS := src/main.mm src/camera.mm src/bunny_mesh.mm src/alps_terrain.mm src/simulator.mm src/renderer.mm
+SRCS := src/main.mm src/camera.mm src/bunny_mesh.mm src/env_map.mm src/simulator.mm src/renderer.mm
 OBJS := $(patsubst src/%.mm,build/%.o,$(SRCS))
 
 SHADERS := shaders/mpm_sort.metal shaders/mpm_p2g.metal shaders/mpm_grid_g2p.metal \

@@ -93,7 +93,7 @@ inline float3 bunny_point_velocity(float3 p_world, BunnyState bunny) {
 }
 
 // =========================================================================
-// Shared High-Altitude Swiss Alps Atmosphere, Clouds, Environment & AgX HDR
+// Shared noise + photographic HDRI environment (Pizzo Pernice, Poly Haven CC0)
 // =========================================================================
 
 inline float alps_hash21(float2 p) {
@@ -113,116 +113,59 @@ inline float alps_vnoise(float2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-inline float alps_cloud_fbm(float2 p) {
-    float v = 0.0f;
-    float a = 0.52f;
-    const float2x2 rot = float2x2(0.80f, 0.60f, -0.60f, 0.80f);
-    for (int i = 0; i < 4; i++) {
-        v += a * alps_vnoise(p);
-        p = rot * p * 2.05f + float2(11.3f, 7.1f);
-        a *= 0.48f;
-    }
-    return v;
-}
-
 inline float alps_ign(float2 px, float frame) {
     return fract(52.9829189f * fract(0.06711056f * px.x + 0.00583715f * px.y + 0.7548777f * frame));
 }
 
-struct AtmoResult {
-    float3 L;
-    float3 T;
-};
+// Environment yaw (world = rotY(ENV_YAW) * map), backdrop JPEG white point, sun from the 1k HDR peak
+constant float ENV_YAW       = 0.0f;
+constant float ENV_LDR_WHITE = 1.1484375f;
+constant float ENV_EXPOSURE  = 1.0f;
+constant float3 ENV_SUN_MAP  = float3(0.354848f, 0.801376f, -0.481538f);
 
-// Physical single-scattering Rayleigh + Mie alpine atmosphere (4-step fast, crisp dry 3000m Swiss air)
-inline AtmoResult alps_atmo(float3 rd, float3 sd, float dist_m, float h0_m, float h1_m) {
-    const float3 bR = float3(5.8e-6f, 13.8e-6f, 34.5e-6f);
-    const float3 bM = float3(3.4e-6f, 3.0e-6f, 2.8e-6f);
-    float mu = dot(rd, sd);
-    float g = 0.78f;
-    float pR = 0.0596831f * (1.0f + mu * mu);
-    float pM = (1.0f - g * g) / (12.56637f * pow(max(1.0f + g * g - 2.0f * g * mu, 1e-3f), 1.5f));
-
-    const int STEPS = 4;
-    float ds = dist_m * 0.25f;
-    float3 tau = float3(0.0f);
-    float3 L = float3(0.0f);
-    float inv_sy = 1.0f / max(sd.y, 0.22f);
-    for (int i = 0; i < STEPS; i++) {
-        float frac = (float(i) + 0.5f) * 0.25f;
-        float h = max(0.0f, mix(h0_m, h1_m, frac));
-        float r = exp(-h * (1.0f / 8500.0f));
-        float m = exp(-h * (1.0f / 1250.0f));
-        float3 b = bR * r + bM * m;
-        float3 Ts = exp(-(bR * (8500.0f * r) + bM * (1250.0f * m)) * inv_sy);
-        L += exp(-tau - b * (ds * 0.5f)) * Ts * (bR * (r * pR) + bM * (m * pM)) * ds;
-        tau += b * ds;
-    }
-    return AtmoResult{ 24.0f * L, exp(-tau) };
+inline float3 env_rot_y(float3 d, float a) {
+    float c = cos(a), s = sin(a);
+    return float3(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
 }
 
-inline float3 alps_sky_gradient(float3 rd, float3 sun_dir) {
-    float y = clamp(rd.y, 0.0f, 1.0f);
-    float D = (y > 0.012f) ? min(19500.0f / y, 78000.0f) : 78000.0f;
-    AtmoResult a = alps_atmo(rd, sun_dir, D, 3000.0f, 3000.0f + y * D);
-    float3 col = a.L;
-    // Crisp azure alpine zenith & luminous sunlit horizon
-    float zenith_boost = smoothstep(0.08f, 0.72f, y);
-    col = mix(col, col * float3(0.74f, 0.90f, 1.24f), zenith_boost * 0.65f);
-    float horiz = exp(-fabs(rd.y) * 8.0f);
-    col = mix(col, float3(0.72f, 0.88f, 1.04f), horiz * 0.24f);
-    float sun_dot = max(dot(rd, sun_dir), 0.0f);
-    col += float3(1.0f, 0.93f, 0.80f) * (0.20f * pow(sun_dot, 20.0f));
-    return col;
+inline float3 env_sun_dir(float4 lp) {
+    float3 s = env_rot_y(normalize(ENV_SUN_MAP), ENV_YAW);
+    return normalize(float3(s.x * lp.z - s.z * lp.w, s.y, s.x * lp.w + s.z * lp.z));
 }
 
-inline float3 alps_add_clouds_and_sun(float3 sky, float3 rd, float3 sun_dir, float sim_time, bool include_sun_disc) {
-    float3 col = sky;
-    if (rd.y > 0.015f) {
-        float2 wind = float2(0.018f, 0.008f) * sim_time;
-        float2 uv_hi = rd.xz / (rd.y + 0.26f) * 1.15f + wind * 0.55f + float2(3.2f, -1.7f);
-        float cirrus = smoothstep(0.56f, 0.84f, alps_cloud_fbm(uv_hi)) * smoothstep(0.04f, 0.22f, rd.y) * 0.30f;
-        col = mix(col, float3(1.05f, 1.06f, 1.08f), cirrus);
-
-        float2 uv_c = rd.xz / (rd.y + 0.19f) * 1.45f + wind;
-        float d0 = alps_cloud_fbm(uv_c);
-        float dens = smoothstep(0.45f, 0.72f, d0) * smoothstep(0.02f, 0.13f, rd.y);
-        if (dens > 0.004f) {
-            float2 sun_step = normalize(sun_dir.xz + float2(1e-4f)) * 0.11f;
-            float d_sun = alps_cloud_fbm(uv_c + sun_step);
-            float lit_edge = clamp(0.58f + (d0 - d_sun) * 3.8f, 0.16f, 1.0f);
-            float sun_dot = max(dot(rd, sun_dir), 0.0f);
-            float silver = pow(sun_dot, 8.0f) * (1.0f - dens * 0.55f) * 0.65f;
-            float3 cloud_bright = float3(1.18f, 1.14f, 1.08f) + float3(0.35f, 0.28f, 0.18f) * silver;
-            float3 cloud_shadow = float3(0.44f, 0.55f, 0.72f);
-            float3 cloud_col = mix(cloud_shadow, cloud_bright, lit_edge);
-            cloud_col = mix(float3(0.76f, 0.86f, 0.96f), cloud_col, smoothstep(0.02f, 0.16f, rd.y));
-            col = mix(col, cloud_col, clamp(dens * 0.92f, 0.0f, 0.94f));
-        }
-    }
-    if (include_sun_disc) {
-        float s = max(dot(rd, sun_dir), 0.0f);
-        col += float3(1.0f, 0.96f, 0.86f) * (pow(s, 96.0f) * 0.55f + pow(s, 720.0f) * 4.5f);
-    }
-    return col;
+inline float2 env_equirect_uv(float3 d) {
+    return float2(atan2(d.x, -d.z) * (0.5f / M_PI_F) + 0.5f, 0.5f - asin(clamp(d.y, -1.0f, 1.0f)) * (1.0f / M_PI_F));
 }
 
-// Shared Sky-Altitude 360 Swiss Alps Cubemap Reflection (real -Y Alps valley, zero fake pool bounce!)
+// Backdrop mip for a view whose pixels span `pixel_angle` radians
+inline float env_backdrop_lod(float pixel_angle, texture2d<float, access::sample> backdrop) {
+    return max(0.0f, log2(max(pixel_angle * float(backdrop.get_height()) * (1.0f / M_PI_F), 1e-4f)));
+}
+
+// 8k sRGB backdrop with clipped highlights (sun, glare) restored from the 1k HDR
+inline float3 env_radiance(float3 dir_world, float lod, float hdr_cap,
+                           texture2d<float, access::sample> backdrop,
+                           texture2d<float, access::sample> radiance) {
+    constexpr sampler bd_samp(filter::linear, mip_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+    constexpr sampler hdr_samp(filter::linear, s_address::repeat, t_address::clamp_to_edge);
+    float2 uv = env_equirect_uv(env_rot_y(normalize(dir_world), -ENV_YAW));
+    float3 ldr = backdrop.sample(bd_samp, uv, level(lod)).rgb;
+    float peak = max(ldr.r, max(ldr.g, ldr.b));
+    float3 col = ldr * ENV_LDR_WHITE;
+    if (peak > 0.85f) {
+        float3 hdr = min(radiance.sample(hdr_samp, uv).rgb, float3(hdr_cap));
+        col = mix(col, max(col, hdr), smoothstep(0.85f, 0.98f, peak));
+    }
+    return col * ENV_EXPOSURE;
+}
+
+// Prefiltered environment cubemap lookup (mip chain stands in for roughness)
 inline float3 water_alpine_env(float3 rd, float3 sun_dir, float t, float rough,
                                texturecube<float, access::sample> alps_cube,
                                bool include_clouds) {
     constexpr sampler cube_samp(mag_filter::linear, min_filter::linear, mip_filter::linear);
-    float mip = clamp(pow(clamp(rough, 0.0f, 1.0f), 0.72f) * 5.5f, 0.0f, 5.5f);
-    float4 c = alps_cube.sample(cube_samp, rd, level(mip));
-    float3 env = c.rgb;
-    if (include_clouds && rd.y > 0.015f) {
-        float cloud_vis = (1.0f - clamp(c.a, 0.0f, 1.0f)) * (1.0f - smoothstep(2.0f, 5.0f, mip));
-        if (cloud_vis > 0.01f) {
-            float3 sky_clouds = alps_add_clouds_and_sun(c.rgb, rd, sun_dir, t, false);
-            env = mix(c.rgb, sky_clouds, cloud_vis);
-        }
-    }
-    return env;
+    float mip = clamp(pow(clamp(rough, 0.0f, 1.0f), 0.72f) * 6.5f, 0.0f, 6.5f);
+    return alps_cube.sample(cube_samp, rd, level(mip)).rgb;
 }
 
 // AgX Filmic Tone Mapping (Troy Sobotka / Blender 4.0 style, preserves snow & sky hues!)
@@ -260,10 +203,4 @@ inline float3 agx_tonemap(float3 col, float exposure) {
     float luma = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
     c = mix(float3(luma), c, 1.14f);
     return clamp(c, 0.0f, 1.0f);
-}
-
-// Fast linear-to-sRGB approx (BGRA8Unorm drawable is non-_sRGB)
-inline float3 linear_to_srgb(float3 c) {
-    c = clamp(c, 0.0f, 1.0f);
-    return mix(c * 12.92f, 1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f, step(float3(0.0031308f), c));
 }
