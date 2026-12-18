@@ -45,3 +45,19 @@ RiverScene makeRiver(float slope) {
     setRiverSlope(scene, slope);
     return scene;
 }
+
+uint32_t recycleRate(float sine, uint32_t particles) {
+    float speed = 0.93f * (1.75f + 2.1f * sine);
+    if (sine > 0) {
+        constexpr float drag = 0.0237f;
+        float terminal = 0.34f * sine / drag;
+        float time = 256 / std::max(speed, 0.5f * terminal);
+        for (int i = 0; i < 6; ++i) {
+            float decay = std::exp(-drag * time);
+            time -= (terminal * time + (speed - terminal) * (1 - decay) / drag - 256)
+                  / (terminal + (speed - terminal) * decay);
+        }
+        speed = std::min(256 / std::max(time, 0.001f), 4.2f);
+    }
+    return std::max(10500u, uint32_t(std::ceil(1.15f * particles * 0.4f * speed / 256)));
+}

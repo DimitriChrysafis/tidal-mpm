@@ -114,6 +114,8 @@ struct SimParams {
     float wave_surge;
     float pad2;
     float pad3;
+    uint32_t max_recycle;
+    RiverScene river;
 };
 
 struct RenderUniforms {
