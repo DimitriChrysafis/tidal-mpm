@@ -95,6 +95,9 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
         scenePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
         if (err) fprintf(stderr, "scenePSO error: %s\n", err.localizedDescription.UTF8String);
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_copy_scene"];
+        copyScenePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "copyScenePSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
     {
@@ -286,6 +289,9 @@ void FluidRenderer::allocateTargets(uint32_t w, uint32_t h) {
     const MTLTextureUsage rtRead   = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     const MTLTextureUsage rwTex    = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 
+    cachedView_ = {};
+    staticColor_ = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
+    staticDepth_ = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, rtRead);
     bgColorTex_   = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
     hdrColorTex_  = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
     bgDepthTex_   = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, rtRead);
@@ -377,7 +383,21 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
     resize(dw, dh);
     id<MTLBuffer> uBuf = uniformBufs_[frameSlot % kMaxInFlight];
 
-    auto drawScene = [&](id<MTLRenderCommandEncoder> enc) {
+    const auto& u = *static_cast<const RenderUniforms*>(uBuf.contents);
+    if (memcmp(&cachedView_, &u.view, sizeof(u.view)) ||
+        memcmp(&cachedProj_, &u.proj, sizeof(u.proj)) ||
+        memcmp(&cachedRiver_, &river, sizeof(river))) {
+        cachedView_ = u.view;
+        cachedProj_ = u.proj;
+        cachedRiver_ = river;
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = staticColor_;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.depthAttachment.texture = staticDepth_;
+        pass.depthAttachment.loadAction = MTLLoadActionDontCare;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:pass];
         [enc setRenderPipelineState:scenePSO_];
         [enc setDepthStencilState:depthAlwaysWrite_];
         [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
@@ -393,9 +413,21 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentBytes:&river length:sizeof(river) atIndex:1];
         [enc setFragmentTexture:alpsEnvCube_ atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:324 instanceCount:RIVER_BOX_COUNT];
+        [enc endEncoding];
+    }
+
+    auto drawScene = [&](id<MTLRenderCommandEncoder> enc) {
+        [enc setRenderPipelineState:copyScenePSO_];
+        [enc setDepthStencilState:depthAlwaysWrite_];
+        [enc setFragmentTexture:staticColor_ atIndex:0];
+        [enc setFragmentTexture:staticDepth_ atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
         if (numParticles) {
             [enc setRenderPipelineState:duckPSO_];
+            [enc setDepthStencilState:depthLessWrite_];
+            [enc setVertexBuffer:uBuf offset:0 atIndex:0];
+            [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
             [enc setCullMode:MTLCullModeBack];
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
             [enc setVertexBuffer:ducks offset:0 atIndex:1];

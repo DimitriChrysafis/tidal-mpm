@@ -35,6 +35,13 @@ struct SceneFragOut {
     float depth [[depth(any)]];
 };
 
+fragment SceneFragOut fs_copy_scene(FullscreenOut in [[stage_in]],
+                                    texture2d<float, access::read> color [[texture(0)]],
+                                    depth2d<float, access::read> depth [[texture(1)]]) {
+    uint2 p = uint2(in.pos.xy);
+    return {color.read(p), depth.read(p)};
+}
+
 // Infinite HDRI backdrop; bake mode (render_flags.z) feeds the reflection cubemap with a lower sun cap
 fragment SceneFragOut fs_scene_opaque(
     FullscreenOut in [[stage_in]],
@@ -56,4 +63,3 @@ fragment SceneFragOut fs_scene_opaque(
     out.depth = 1.0f;
     return out;
 }
-

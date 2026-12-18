@@ -65,6 +65,10 @@ private:
 
     // Render pipelines
     id<MTLRenderPipelineState> scenePSO_;
+    id<MTLRenderPipelineState> copyScenePSO_;
+    id<MTLTexture> staticColor_, staticDepth_;
+    simd_float4x4 cachedView_{}, cachedProj_{};
+    RiverScene cachedRiver_{};
     id<MTLRenderPipelineState> riverPSO_;
     id<MTLRenderPipelineState> duckPSO_;
     id<MTLRenderPipelineState> spherePSO_;
