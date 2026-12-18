@@ -34,8 +34,12 @@ void OrbitCamera::reset() {
     yaw = 0.64f;
     pitch = -0.36f;
     distance = 515.0f;
-    fovY = float(M_PI) / 4;
     rebuildMatrices();
+}
+
+simd_float3 OrbitCamera::ray(simd_float2 ndc) const {
+    simd_float4 v = simd_make_float4(ndc.x / proj.columns[0].x, ndc.y / proj.columns[1].y, -1, 0);
+    return simd_mul(invView, v).xyz;
 }
 
 void OrbitCamera::setAspect(float width, float height) {
@@ -46,7 +50,7 @@ void OrbitCamera::setAspect(float width, float height) {
 
 void OrbitCamera::orbit(float dx, float dy) {
     yaw -= dx * 0.0055f;
-    pitch = std::clamp(pitch - dy * 0.0055f, -1.48f, 0.98f);
+    pitch = std::clamp(pitch - dy * 0.0055f, -1.53f, 1.53f);
     rebuildMatrices();
 }
 
@@ -60,12 +64,12 @@ void OrbitCamera::pan(float dx, float dy) {
 }
 
 void OrbitCamera::zoom(float scrollDelta) {
-    float factor = std::exp(std::clamp(-scrollDelta, -120.0f, 120.0f) * 0.0028f);
+    float factor = std::exp(std::clamp(-scrollDelta, -120.0f, 120.0f) * 0.0013f);
     distance = std::clamp(distance * factor, minDistance, maxDistance);
     rebuildMatrices();
 }
 
-void OrbitCamera::moveWASD(float forward, float right, float up, float dt) {
+void OrbitCamera::move(float forward, float right, float up, float dt) {
     if (forward == 0.0f && right == 0.0f && up == 0.0f) return;
     float spd = 165.0f * std::min(dt, 0.05f);
     simd_float3 fwd = simd_make_float3(-invView.columns[2].x, 0.0f, -invView.columns[2].z);

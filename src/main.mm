@@ -127,7 +127,6 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
     OrbitCamera cam;
     cam.setAspect((float)W, (float)H);
-    cam.reset();
 
     const float radius = 0.78f;
     uint32_t slot = 0;
@@ -171,6 +170,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 }
 
 @interface SimMTKView : MTKView
+@property (nonatomic, copy) BOOL (^onPointer)(NSEventType type, simd_float2 ndc);
 @property (nonatomic, copy) void (^onMouseDrag)(float dx, float dy, BOOL isPan);
 @property (nonatomic, copy) void (^onScroll)(float delta);
 @property (nonatomic, copy) void (^onKeyChange)(uint16_t keyCode, BOOL down, NSString* chars);
@@ -178,14 +178,30 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
 @implementation SimMTKView {
     NSPoint _lastMouse;
-    BOOL _panning;
+    BOOL _panning, _grabbed;
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
 
+- (BOOL)pointAtScene:(NSEvent*)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSSize size = self.bounds.size;
+    if (!self.onPointer || size.width <= 0 || size.height <= 0) return NO;
+    return self.onPointer(event.type, simd_make_float2(2 * p.x / size.width - 1, 2 * p.y / size.height - 1));
+}
+
+- (void)mouseMoved:(NSEvent*)event { [self pointAtScene:event]; }
+
+- (void)mouseUp:(NSEvent*)event {
+    if (_grabbed) [self pointAtScene:event];
+    _grabbed = NO;
+}
+
 - (void)mouseDown:(NSEvent*)event {
+    [self.window makeFirstResponder:self];
     _lastMouse = [self convertPoint:event.locationInWindow fromView:nil];
     _panning = (event.modifierFlags & NSEventModifierFlagShift) != 0;
+    _grabbed = !_panning && [self pointAtScene:event];
 }
 
 - (void)rightMouseDown:(NSEvent*)event {
@@ -194,6 +210,10 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 }
 
 - (void)mouseDragged:(NSEvent*)event {
+    if (_grabbed) {
+        [self pointAtScene:event];
+        return;
+    }
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     float dx = (float)(p.x - _lastMouse.x);
     float dy = (float)(_lastMouse.y - p.y);
@@ -217,7 +237,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 }
 
 - (void)keyDown:(NSEvent*)event {
-    if (self.onKeyChange) self.onKeyChange(event.keyCode, YES, event.charactersIgnoringModifiers);
+    if (!event.isARepeat && self.onKeyChange) self.onKeyChange(event.keyCode, YES, event.charactersIgnoringModifiers);
 }
 
 - (void)keyUp:(NSEvent*)event {
@@ -239,6 +259,9 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
     NSTextField* _hudLabel;
     NSButton* _fluidCheck;
+    NSButton* _moveCheck;
+    simd_float2 _dragOffset;
+    float _normalSpeed;
     NSButton* _pauseBtn;
     NSSlider* _slopeSlider;
     NSSlider* _slowSlider;
@@ -270,6 +293,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _sim = std::make_unique<MLSMPMSimulator>(_device, library);
     _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, env);
 
+    _normalSpeed = 1;
     _fluidMode = true;
     _paused = false;
     _particleRadius = 0.78f;
@@ -285,7 +309,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
                                                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
-    [_window setTitle:@"tidal-mpm"];
+    [_window setTitle:@"tidal-mpm | River Rapids"];
+    _window.acceptsMouseMovedEvents = YES;
     [_window center];
 
     _mtkView = [[SimMTKView alloc] initWithFrame:frame device:_device];
@@ -297,9 +322,33 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _mtkView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     _camera.setAspect(1440.0f, 900.0f);
-    _camera.reset();
 
     __weak AppDelegate* weakSelf = self;
+    _mtkView.onPointer = ^BOOL(NSEventType type, simd_float2 ndc) {
+        AppDelegate* s = weakSelf;
+        if (!s || s->_paused) return NO;
+        RiverScene& river = s->_sim->river;
+        DeckRay ray(river, s->_camera.position, s->_camera.ray(ndc));
+        simd_float2 hit;
+        if (type == NSEventTypeLeftMouseUp) {
+            releasePlank(river);
+        } else if (type == NSEventTypeLeftMouseDragged) {
+            if (river.selected >= 0 && ray.intersect(hit)) placePlank(river, hit + s->_dragOffset);
+        } else {
+            int pick = ray.pick(river, s->_moveCheck.state == NSControlStateValueOn);
+            river.hovered = pick == DeckRay::mother ? -1 : pick;
+            if (type == NSEventTypeLeftMouseDown && pick >= 0) {
+                if (pick == DeckRay::mother) {
+                    s->_sim->spawnDucks(8, true);
+                } else if (ray.intersect(hit)) {
+                    river.selected = pick;
+                    s->_dragOffset = river.boxes[pick].center_radius.xz - hit;
+                } else return NO;
+                return YES;
+            }
+        }
+        return NO;
+    };
     _mtkView.onMouseDrag = ^(float dx, float dy, BOOL isPan) {
         AppDelegate* s = weakSelf;
         if (!s) return;
@@ -319,14 +368,21 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         NSString* c = [chars lowercaseString];
         if ([c isEqualToString:@"r"]) {
             [s onResetRiver:nil];
+        } else if ([c isEqualToString:@"u"]) {
+            [s onSpawnDucks:nil];
+        } else if ([c isEqualToString:@"m"]) {
+            [s->_moveCheck performClick:nil];
         } else if ([c isEqualToString:@"f"]) {
-            s->_fluidMode = !s->_fluidMode;
-            s->_fluidCheck.state = s->_fluidMode ? NSControlStateValueOn : NSControlStateValueOff;
+            [s->_fluidCheck performClick:nil];
         } else if ([c isEqualToString:@"p"]) {
-            s->_paused = !s->_paused;
-            s->_pauseBtn.title = s->_paused ? @"Resume (P)" : @"Pause (P)";
+            [s onPauseToggle:nil];
         } else if ([c isEqualToString:@"s"]) {
-            s->_sim->timeScale = (s->_sim->timeScale > 0.35f) ? 0.15f : 1.0f;
+            if (s->_sim->timeScale > 0.25f) {
+                s->_normalSpeed = s->_sim->timeScale;
+                s->_sim->timeScale = 0.15f;
+            } else {
+                s->_sim->timeScale = s->_normalSpeed;
+            }
             s->_slowSlider.floatValue = s->_sim->timeScale;
         } else if (keyCode == 53) {
             [NSApp terminate:nil];
@@ -356,7 +412,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     [pill addSubview:_hudLabel];
     [_mtkView addSubview:pill];
 
-    CGFloat pw = 236.0, ph = 238.0;
+    CGFloat pw = 236.0, ph = 322.0;
     NSVisualEffectView* panel = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(1440 - pw - 14, 900 - ph - 14, pw, ph)];
     panel.material = NSVisualEffectMaterialHUDWindow;
     panel.blendingMode = NSVisualEffectBlendingModeWithinWindow;
@@ -370,6 +426,11 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _fluidCheck.frame = NSMakeRect(12, y, pw - 24, 20);
     _fluidCheck.state = NSControlStateValueOn;
     [panel addSubview:_fluidCheck];
+    y -= 28;
+
+    _moveCheck = [NSButton checkboxWithTitle:@"Move Planks (M)" target:self action:@selector(onMoveToggle:)];
+    _moveCheck.frame = NSMakeRect(12, y, pw - 24, 20);
+    [panel addSubview:_moveCheck];
     y -= 28;
 
     auto addSlider = [&](NSString* label, float minV, float maxV, float curV) -> NSSlider* {
@@ -397,7 +458,11 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         [panel addSubview:b];
         return b;
     };
+    addBtn(@"Spawn Ducks (U)", 12, pw - 24, @selector(onSpawnDucks:));
+    y -= 28;
     addBtn(@"Reset Planks", 12, pw - 24, @selector(onResetPlanks:));
+    y -= 28;
+    addBtn(@"Reset Camera", 12, pw - 24, @selector(onResetCamera:));
     y -= 28;
     _pauseBtn = addBtn(@"Pause (P)", 12, (pw - 30) * 0.5, @selector(onPauseToggle:));
     addBtn(@"Reset (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onResetRiver:));
@@ -410,17 +475,34 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     [_window makeFirstResponder:_mtkView];
 }
 
+- (void)onMoveToggle:(NSButton*)sender {
+    releasePlank(_sim->river);
+    [_window makeFirstResponder:_mtkView];
+}
+
+- (void)onSpawnDucks:(id)sender {
+    _sim->spawnDucks(5 + arc4random_uniform(6));
+    [_window makeFirstResponder:_mtkView];
+}
+
+- (void)onResetCamera:(id)sender {
+    _camera.reset();
+    [_window makeFirstResponder:_mtkView];
+}
+
 - (void)onResetPlanks:(id)sender {
     resetPlanks(_sim->river);
     [_window makeFirstResponder:_mtkView];
 }
 
 - (void)onResetRiver:(id)sender {
+    releasePlank(_sim->river);
     _sim->resetRiver();
     [_window makeFirstResponder:_mtkView];
 }
 
 - (void)onPauseToggle:(NSButton*)sender {
+    releasePlank(_sim->river);
     _paused = !_paused;
     _pauseBtn.title = _paused ? @"Resume (P)" : @"Pause (P)";
     [_window makeFirstResponder:_mtkView];
@@ -428,8 +510,9 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
 - (void)onSliderChanged:(id)sender {
     setRiverSlope(_sim->river, std::round(_slopeSlider.floatValue * 2) * 0.5f);
-    _sim->timeScale    = _slowSlider.floatValue;
-    _particleRadius    = _radiusSlider.floatValue;
+    _sim->timeScale = std::round(_slowSlider.floatValue * 20) * 0.05f;
+    _particleRadius = _radiusSlider.floatValue;
+    [_window makeFirstResponder:_mtkView];
 }
 
 - (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size {
@@ -455,7 +538,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     float rgt = (_keys[124] ? 1.0f : 0.0f) - (_keys[123] ? 1.0f : 0.0f);
     float up  = (_keys[14] ? 1.0f : 0.0f) - (_keys[12] ? 1.0f : 0.0f);
     if (fwd != 0.0f || rgt != 0.0f || up != 0.0f) {
-        _camera.moveWASD(fwd, rgt, up, dt);
+        _camera.move(fwd, rgt, up, dt);
     }
 
     uint32_t slot = _frameSlot++ % FluidRenderer::kMaxInFlight;
@@ -470,7 +553,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         dispatch_semaphore_signal(sem);
     }];
 
-    if (!_paused) {
+    if (!_paused || !_sim->numParticles) {
         bool markAll = _sim->consumeMarkAllFlag();
         _sim->step(cb, dt, slot,
                    [&](id<MTLBlitCommandEncoder> blit, uint32_t n) {
