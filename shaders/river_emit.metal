@@ -1,11 +1,5 @@
 #include "river_sdf.h"
 
-inline uint pcg(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
 inline uint river_bin(float3 p) {
     uint3 b = uint3(p) / 6u;
     return (b.x * B6_Y + b.y) * B6_Z + b.z;

@@ -54,6 +54,12 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library) {
     for (uint32_t i = 0; i < kMaxInFlight; i++) {
         simParamsBufs_[i] = [device newBufferWithLength:sizeof(SimParams) options:MTLResourceStorageModeShared];
     }
+    for (int i = 0; i < 2; ++i) {
+        duckBufs_[i] = [device newBufferWithLength:256 * sizeof(Duck) options:MTLResourceStorageModePrivate];
+    }
+    duckArgs_ = [device newBufferWithLength:32 options:MTLResourceStorageModePrivate];
+    prepareDucksPSO_ = makeSimPSO(device, library, @"prepare_ducks");
+    updateDucksPSO_ = makeSimPSO(device, library, @"update_ducks");
     recycleBuf_ = [device newBufferWithLength:4 options:MTLResourceStorageModePrivate];
 
     emitPSO_          = makeSimPSO(device, library, @"emit_river");
@@ -71,7 +77,15 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library) {
     g2pSub1PSO_       = makeSimPSO(device, library, @"g2p_sub1");
 }
 
+void MLSMPMSimulator::spawnDucks(uint32_t count, bool bounce) {
+    pendingDucks_ += count;
+    if (bounce) motherBounce_ = 1;
+}
+
 void MLSMPMSimulator::resetRiver() {
+    duckSeed_ = 13;
+    pendingDucks_ = 0;
+    motherBounce_ = 0;
     emitCarry_ = recycleCarry_ = 0;
     river.velocity = {};
     numParticles = 0;
@@ -110,12 +124,27 @@ void MLSMPMSimulator::step(
     params.time_scale = ts;
     params.sim_time = simTime;
     params.river = river;
-    river.velocity = {};
+    river.velocity *= 0.72f;
+    params.new_ducks = pendingDucks_;
+    params.duck_seed = duckSeed_;
+    params.mother_bounce = motherBounce_;
+    motherBounce_ = std::max(0.0f, motherBounce_ - deltaTime * 2.2f * ts);
+    duckSeed_ += pendingDucks_;
+    pendingDucks_ = 0;
     id<MTLBuffer> spBuf = simParamsBufs_[frameSlot % kMaxInFlight];
     memcpy(spBuf.contents, &params, sizeof(params));
 
     {
         id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+        size_t bytes = duckBufs_[0].length;
+        if (duckSeed_ * sizeof(Duck) > bytes) {
+            id<MTLBuffer> old = duckBufs_[bufIdx_];
+            while (bytes < duckSeed_ * sizeof(Duck)) bytes *= 2;
+            for (int i = 0; i < 2; ++i) {
+                duckBufs_[i] = [old.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            }
+            [blit copyFromBuffer:old sourceOffset:0 toBuffer:duckBufs_[bufIdx_] destinationOffset:0 size:old.length];
+        }
         if (needsFullClear_) {
             [blit fillBuffer:cellBuf_ range:NSMakeRange(0, cellBuf_.length) value:0];
             [blit fillBuffer:dirtyBuf_ range:NSMakeRange(0, dirtyBuf_.length) value:0];
@@ -185,6 +214,12 @@ void MLSMPMSimulator::step(
 
     bufIdx_ = dstIdx;
 
+    [enc setComputePipelineState:prepareDucksPSO_];
+    [enc setBuffer:duckBufs_[prevBufIdx] offset:0 atIndex:0];
+    [enc setBuffer:duckArgs_ offset:0 atIndex:1];
+    [enc setBuffer:spBuf offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
     for (int sub = 0; sub < 2; sub++) {
         id<MTLBuffer> prevInd = indirectBufs_[sub ^ 1];
         id<MTLBuffer> currInd = indirectBufs_[sub];
@@ -227,6 +262,8 @@ void MLSMPMSimulator::step(
         [enc setBuffer:cellBuf_ offset:0 atIndex:0];
         [enc setBuffer:activeBlocksBuf_ offset:0 atIndex:1];
         [enc setBuffer:spBuf offset:0 atIndex:2];
+        [enc setBuffer:duckBufs_[prevBufIdx] offset:0 atIndex:3];
+        [enc setBuffer:duckArgs_ offset:0 atIndex:4];
         [enc dispatchThreadgroupsWithIndirectBuffer:currInd indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
 
         [enc setComputePipelineState:(isSub0 ? g2pSub0PSO_ : g2pSub1PSO_)];
@@ -238,11 +275,20 @@ void MLSMPMSimulator::step(
         [enc setBuffer:activeB6Buf_ offset:0 atIndex:5];
         [enc setBuffer:cellBuf_ offset:0 atIndex:6];
         [enc setBuffer:spBuf offset:0 atIndex:7];
+        [enc setBuffer:duckBufs_[prevBufIdx] offset:0 atIndex:8];
+        [enc setBuffer:duckArgs_ offset:0 atIndex:10];
         if (!isSub0) {
             [enc setBuffer:b6CountsBuf_ offset:0 atIndex:9];
         }
         [enc dispatchThreadgroupsWithIndirectBuffer:b6IndirectBuf_ indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
+    [enc setComputePipelineState:updateDucksPSO_];
+    [enc setBuffer:duckBufs_[prevBufIdx] offset:0 atIndex:0];
+    [enc setBuffer:duckBufs_[bufIdx_] offset:0 atIndex:1];
+    [enc setBuffer:cellBuf_ offset:0 atIndex:2];
+    [enc setBuffer:spBuf offset:0 atIndex:3];
+    [enc setBuffer:duckArgs_ offset:0 atIndex:4];
+    [enc dispatchThreadgroupsWithIndirectBuffer:duckArgs_ indirectBufferOffset:16 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     [enc endEncoding];
 }

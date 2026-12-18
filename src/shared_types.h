@@ -69,6 +69,13 @@ struct RiverScene {
     RiverBox boxes[RIVER_BOX_COUNT];
 };
 
+struct Duck {
+    SHARED_FLOAT4 pos_yaw;
+    SHARED_FLOAT4 vel_spin;
+    float pitch, roll, scale;
+    uint32_t style;
+};
+
 struct SimParams {
     uint32_t particle_count;
     uint32_t old_count;
@@ -77,6 +84,9 @@ struct SimParams {
     float time_scale;
     float sim_time;
     uint32_t max_recycle;
+    uint32_t new_ducks;
+    uint32_t duck_seed;
+    float mother_bounce;
     RiverScene river;
 };
 

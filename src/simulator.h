@@ -9,6 +9,9 @@ public:
 
     MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library);
     void resetRiver();
+    void spawnDucks(uint32_t count, bool bounce = false);
+    id<MTLBuffer> ducks() const { return duckBufs_[bufIdx_]; }
+    id<MTLBuffer> duckArgs() const { return duckArgs_; }
     RiverScene river = makeRiver();
 
     void step(id<MTLCommandBuffer> cmdBuf,
@@ -51,6 +54,13 @@ private:
     id<MTLBuffer> b6IndirectBuf_;
 
     id<MTLBuffer> simParamsBufs_[kMaxInFlight];
+
+    id<MTLBuffer> duckBufs_[2];
+    id<MTLBuffer> duckArgs_;
+    id<MTLComputePipelineState> prepareDucksPSO_;
+    id<MTLComputePipelineState> updateDucksPSO_;
+    uint32_t duckSeed_ = 13, pendingDucks_ = 0;
+    float motherBounce_ = 0;
 
     id<MTLBuffer> recycleBuf_;
     id<MTLComputePipelineState> emitPSO_;

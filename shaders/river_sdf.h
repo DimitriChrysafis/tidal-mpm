@@ -1,6 +1,12 @@
 #pragma once
 #include "common.metal"
 
+inline uint pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
 inline float3 deck_dir(float3 p, constant RiverScene& r) {
     return float3(p.x, p.y * r.cosine + p.z * r.sine, p.z * r.cosine - p.y * r.sine);
 }

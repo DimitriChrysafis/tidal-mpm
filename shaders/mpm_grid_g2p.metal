@@ -1,4 +1,5 @@
 #include "river_sdf.h"
+#include "duck_hull.h"
 
 inline uint cell_index(int x, int y, int z) {
     return uint(((x * GRID_Y) + y) * GRID_Z + z);
@@ -16,6 +17,8 @@ kernel void update_grid(
     device int4* cells                           [[buffer(0)]],
     device const uint* active_blks               [[buffer(1)]],
     constant SimParams& params                   [[buffer(2)]],
+    device const Duck* ducks                     [[buffer(3)]],
+    device const uint* duck_args                 [[buffer(4)]],
     uint lane                                    [[thread_index_in_simdgroup]],
     uint wg_id                                   [[threadgroup_position_in_grid]],
     uint lid                                     [[thread_index_in_threadgroup]]
@@ -31,6 +34,8 @@ kernel void update_grid(
     constant RiverScene& r = params.river;
     float3 center = float3(bx, by, bz) * 8 + 4;
     uint mask = river_mask(center, 7.4f, lane, r);
+    threadgroup Hulls cache;
+    uint nearby = nearby_ducks(cache, ducks, duck_args[4], lid, 256, center, 6.963f);
 
     int lz  = int(lid & 7u);
     int ly  = int((lid >> 3u) & 7u);
@@ -62,6 +67,7 @@ kernel void update_grid(
                 if (vn < 0) v = (v - obs - vn * hit.xyz) * (1 - 0.014f * params.time_scale) + obs;
             }
         }
+        if (nearby) collide_ducks(p, v, cache, nearby, params.time_scale, false);
         if (gx < 2 || gx > BOX_X - 3) v.x = 0;
         if (gy < 2 || gy > BOX_Y - 3) v.y = 0;
         if (gz < 2 || gz > BOX_Z - 3) v.z = 0;
@@ -80,6 +86,8 @@ inline float3 finalize_g2p_particle(
     float3 b1,
     float3 b2,
     uint mask,
+    threadgroup const Hulls& cache,
+    uint nearby,
     constant SimParams& params,
     device float4* pos_buf,
     device half4* vel_buf,
@@ -95,6 +103,10 @@ inline float3 finalize_g2p_particle(
     float ts = params.time_scale;
     if (dot(vel, vel) > 17.64f) vel *= 4.2f * rsqrt(dot(vel, vel));
     pos += vel * sim_dt;
+    if (nearby) {
+        collide_ducks(pos, vel, cache, nearby, ts, true);
+        if (dot(vel, vel) > 17.64f) vel *= 4.2f * rsqrt(dot(vel, vel));
+    }
     float foam_imp = 0;
     float3 q = deck_point(pos, r);
     if (mask) {
@@ -158,6 +170,8 @@ kernel void g2p_sub0(
     device const uint* active_b6                 [[buffer(5)]],
     device const int4* cells                     [[buffer(6)]],
     constant SimParams& params                   [[buffer(7)]],
+    device const Duck* ducks                     [[buffer(8)]],
+    device const uint* duck_args                 [[buffer(10)]],
     uint wg_id                                   [[threadgroup_position_in_grid]],
     uint lid                                     [[thread_index_in_threadgroup]],
     uint lane                                    [[thread_index_in_simdgroup]]
@@ -190,7 +204,10 @@ kernel void g2p_sub0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint mask = river_mask(float3(b * 6 + 3), 7.25f, lane, params.river);
+    float3 center = float3(b * 6 + 3);
+    threadgroup Hulls cache;
+    uint nearby = nearby_ducks(cache, ducks, duck_args[4], lid, 128, center, 10);
+    uint mask = river_mask(center, 7.25f + 0.90f * nearby, lane, params.river);
 
     for (uint p = range.x + lid; p < range.y; p += 128u) {
         float4 pw  = pos_buf[p];
@@ -232,7 +249,7 @@ kernel void g2p_sub0(
             }
         }
 
-        (void)finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, mask, params,
+        (void)finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, mask, cache, nearby, params,
                                    pos_buf, vel_buf, c03_buf, c47_buf);
     }
 }
@@ -250,6 +267,8 @@ kernel void g2p_sub1(
     device const uint* active_b6                 [[buffer(5)]],
     device const int4* cells                     [[buffer(6)]],
     constant SimParams& params                   [[buffer(7)]],
+    device const Duck* ducks                     [[buffer(8)]],
+    device const uint* duck_args                 [[buffer(10)]],
     device atomic_uint* b6_counts                [[buffer(9)]],
     uint wg_id                                   [[threadgroup_position_in_grid]],
     uint lid                                     [[thread_index_in_threadgroup]],
@@ -288,7 +307,10 @@ kernel void g2p_sub1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint mask = river_mask(float3(b * 6 + 3), 8.15f, lane, params.river);
+    float3 center = float3(b * 6 + 3);
+    threadgroup Hulls cache;
+    uint nearby = nearby_ducks(cache, ducks, duck_args[4], lid, 128, center, 11);
+    uint mask = river_mask(center, 8.15f + 0.90f * nearby, lane, params.river);
 
     uint n_iters = (range.y - range.x + 127u) >> 7u;
     for (uint iter = 0u; iter < n_iters; iter++) {
@@ -367,7 +389,7 @@ kernel void g2p_sub1(
                 }
             }
 
-            float3 new_pos = finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, mask, params,
+            float3 new_pos = finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, mask, cache, nearby, params,
                                    pos_buf, vel_buf, c03_buf, c47_buf);
 
             int3 nb3 = clamp(int3(floor(new_pos)) / 6, int3(0), int3(B6_X - 1, B6_Y - 1, B6_Z - 1));
