@@ -63,6 +63,7 @@ static bool saveBGRA8TexturePNG(id<MTLDevice> device, id<MTLCommandQueue> queue,
     [cb commit];
     [cb waitUntilCompleted];
 
+    if (cb.status == MTLCommandBufferStatusError) return false;
     const uint8_t* src = (const uint8_t*)readBuf.contents;
     std::vector<uint8_t> rgba(bpr * h);
     for (size_t i = 0; i < (size_t)w * h; i++) {
@@ -112,6 +113,12 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
 }
 
 static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const std::string& outDir) {
+    NSError* error = nil;
+    NSString* path = [NSString stringWithUTF8String:outDir.c_str()];
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:&error]) {
+        fprintf(stderr, "Cannot create benchmark directory: %s\n", error.localizedDescription.UTF8String);
+        return 1;
+    }
     id<MTLCommandQueue> queue = [device newCommandQueue];
     EnvironmentAssets env = loadEnvironment(device, queue);
     MLSMPMSimulator sim(device, library);
@@ -128,44 +135,63 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     OrbitCamera cam;
     cam.setAspect((float)W, (float)H);
 
-    const float radius = 0.78f;
     uint32_t slot = 0;
-
-    auto stepOne = [&]() {
-        uint32_t s = slot++ % FluidRenderer::kMaxInFlight;
-        RenderUniforms ru = makeRenderUniforms(cam, sim, W, H, radius, true);
-        renderer.updateUniforms(ru, s);
-
-        bool markAll = sim.consumeMarkAllFlag();
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        sim.step(cb, 1.0f / 60.0f, s,
-                 [&](id<MTLBlitCommandEncoder> blit, uint32_t n) {
-                     renderer.prepareCull(blit, n, s, sim.frameIndex(), markAll);
-                 });
-        renderer.encodeCull(cb, sim.activePosBuffer(), sim.activeVisFlagBuffer(), sim.numParticles, s);
-        renderer.encodeRender(cb, nil, offscreenTex, sim.river, sim.ducks(), sim.duckArgs(), sim.numParticles, true, s);
-        [cb commit];
-        [cb waitUntilCompleted];
-        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-    };
-
-    auto runFrames = [&](int count, int warmup, const std::string& pngName) {
-        double gpuSum = 0.0;
-        int timed = 0;
-        for (int f = 0; f < count; f++) {
-            double ms = stepOne();
-            if (f >= warmup) {
-                gpuSum += ms;
-                timed++;
+    auto runFrames = [&](const char* name, int warmup, bool fluid = true) {
+        constexpr int samples = 60;
+        double total = 0;
+        for (int f = 0; f < warmup + samples; ++f) {
+            @autoreleasepool {
+                uint32_t s = slot++ % FluidRenderer::kMaxInFlight;
+                renderer.updateUniforms(makeRenderUniforms(cam, sim, W, H, 0.78f, fluid), s);
+                bool markAll = sim.consumeMarkAllFlag() || f == 0;
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                sim.step(cb, 1.0f / 120.0f, s, [&](id<MTLBlitCommandEncoder> blit, uint32_t n) {
+                    renderer.prepareCull(blit, n, s, sim.frameIndex(), markAll);
+                });
+                renderer.encodeCull(cb, sim.activePosBuffer(), sim.activeVisFlagBuffer(), sim.numParticles, s);
+                renderer.encodeRender(cb, nil, offscreenTex, sim.river, sim.ducks(), sim.duckArgs(),
+                                      sim.numParticles, fluid, s);
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) {
+                    fprintf(stderr, "Benchmark failed: %s\n", cb.error.localizedDescription.UTF8String);
+                    return false;
+                }
+                if (f >= warmup) total += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             }
         }
-        saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/" + pngName);
-        double avgMs = gpuSum / std::max(1, timed);
-        printf("TIDAL_MPM particles=%u fluid=%.2fms (%.1f FPS)\n",
-               sim.numParticles, avgMs, 1000.0 / std::max(0.1, avgMs));
+        std::string file = outDir + "/" + name + ".png";
+        if (!saveBGRA8TexturePNG(device, queue, offscreenTex, file)) {
+            fprintf(stderr, "Cannot write %s\n", file.c_str());
+            return false;
+        }
+        printf("TIDAL_MPM %s slope=%.1f particles=%u gpu=%.2fms (%.1f FPS)\n",
+               name, sim.river.slope, sim.numParticles, total / samples, 1000 * samples / total);
+        return true;
     };
 
-    runFrames(320, 280, "river.png");
+    if (!runFrames("river_default", 320)) return 1;
+    sim.spawnDucks(8, true);
+    cam.target = simd_make_float3(114, 194, 48);
+    cam.yaw = 0.35f;
+    cam.pitch = -0.32f;
+    cam.distance = 228;
+    cam.rebuildMatrices();
+    if (!runFrames("river_ducks", 8)) return 1;
+
+    cam.reset();
+    setRiverSlope(sim.river, 50);
+    sim.resetRiver();
+    if (!runFrames("river_steep", 300)) return 1;
+
+    setRiverSlope(sim.river, 0);
+    for (int i = 2; i < 6; ++i) {
+        sim.river.selected = i;
+        placePlank(sim.river, simd_make_float2(35 + 32 * i, -57));
+    }
+    releasePlank(sim.river);
+    sim.resetRiver();
+    if (!runFrames("river_dam_particles", 180, false)) return 1;
     return 0;
 }
 
