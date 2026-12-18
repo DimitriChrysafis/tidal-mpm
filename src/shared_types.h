@@ -73,6 +73,27 @@ struct BunnyState {
     SHARED_FLOAT4 extra;       // reserved
 };
 
+#define PLANK_COUNT 8
+#define WATERFALL_START 11
+#define RIVER_BOX_COUNT 15
+#define FLUME_X 114.0f
+#define FLUME_Y 112.0f
+#define FLUME_Z 169.0f
+
+struct RiverBox {
+    SHARED_FLOAT4 center_radius;
+    SHARED_FLOAT4 extent_tone;
+};
+
+struct RiverScene {
+    float cosine, sine, top_z, lip_y;
+    int selected, hovered;
+    uint32_t snapped;
+    float slope;
+    SHARED_FLOAT4 velocity;
+    RiverBox boxes[RIVER_BOX_COUNT];
+};
+
 struct SimParams {
     uint32_t particle_count;
     uint32_t old_count;
