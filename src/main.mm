@@ -106,7 +106,7 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
     u.view            = cam.view;
     u.inv_view        = cam.invView;
     u.camera_pos_time = simd_make_float4(cam.position.x, cam.position.y, cam.position.z, sim.simTime);
-    u.light_params    = simd_make_float4(1.0f, 0.35f, 1.0f, 0.0f);
+    u.light_params    = simd_make_float4(1.0f, 0.30f, 1.0f, 0.0f);
     u.render_flags    = simd_make_float4(fluidMode ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
     return u;
 }

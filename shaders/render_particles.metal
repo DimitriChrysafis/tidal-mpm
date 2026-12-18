@@ -284,10 +284,10 @@ kernel void prepare_spheres(
 
     if (is_visible) {
         uint slot = wg_base + sg_totals[simd_id] + lane_off;
-        float norm_spd = clamp((speed - 0.35f) * 0.42f, 0.0f, 1.0f);
+        float norm_spd = clamp((speed - 0.45f) * 0.32786885f, 0.0f, 1.0f);
         float3 col = speed_to_color(max(norm_spd, foam * 0.85f));
         float energy_a = (u.render_flags.x > 0.5f)
-                       ? clamp(max(foam, speed * 0.16f), 0.0f, 1.0f)
+                       ? saturate(speed * 0.35f)
                        : clamp(max(foam * 0.85f, speed * 0.36f), 0.0f, 1.0f);
         visible[slot] = VisibleInstance{ view_pos, pack_unorm8x4(float4(col, energy_a)) };
     }
