@@ -455,18 +455,6 @@ inline float3 capillary_ripple_grad(float3 wp, float t) {
     return float3(g.x, 0.0f, g.y);
 }
 
-inline float water_caustics_proc(float3 bg_wp, float t) {
-    float2 p = bg_wp.xz;
-    float2 p1 = p * 0.24f;
-    float w1 = sin(p1.x * 1.35f + sin(p1.y * 1.15f + t * 1.3f))
-             * cos(p1.y * 1.25f + cos(p1.x * 0.95f - t * 1.1f));
-    float2 p2 = float2(p.x * 0.72f - p.y * 0.69f, p.x * 0.69f + p.y * 0.72f) * 0.38f + float2(t * 0.25f, -t * 0.35f);
-    float w2 = sin(p2.x * 1.42f + cos(p2.y * 1.32f - t * 1.4f))
-             * cos(p2.y * 1.18f + sin(p2.x * 1.22f + t * 1.2f));
-    float ridge = 1.0f - fabs(w1 + w2) * 0.60f;
-    return pow(clamp(ridge, 0.0f, 1.0f), 5.2f);
-}
-
 // Heitz height-correlated Smith-GGX specular lobe
 inline float ggx_vis_hc(float ndv, float ndl, float a2) {
     float v2 = max(ndv * ndv, 1e-4f);
@@ -712,26 +700,6 @@ fragment float4 fs_ssfr_composite(
     float refr_geo_depth = max(0.0f, final_bg_d - d0);
     float opt_depth = min(refr_geo_depth, max(thick_est, 0.06f));
 
-    if (final_bg_hw < 0.9990f && refr_geo_depth < 65.0f && refr_geo_depth > 0.14f) {
-        float3 bg_vp = view_pos_from_depth(refr_uv, final_bg_d, u);
-        float3 bg_wp = (u.inv_view * float4(bg_vp, 1.0f)).xyz;
-        float2 d_sun_xz = normalize(sun_dir.xz + float2(1e-4f));
-        float sB = clamp(refr_geo_depth * 0.014f, 0.0f, 0.30f);
-        float sR = 0.58f * sB;
-        float3 dSe = float3(d_sun_xz.x, 0.0f, d_sun_xz.y);
-        float cG = water_caustics_proc(bg_wp, t);
-        float3 cRGB = float3(
-            water_caustics_proc(bg_wp - dSe * sR, t),
-            cG,
-            water_caustics_proc(bg_wp + dSe * sB, t)
-        );
-        // Modulate by real smoothed wave curvature focus
-        float focus = 1.0f + clamp(curvature * 1.4f, 0.0f, 1.2f);
-        float c_lum = dot(cRGB, float3(0.299f, 0.587f, 0.114f));
-        cRGB = mix(float3(c_lum), cRGB, 0.52f) * focus;
-        float depth_fade = smoothstep(0.14f, 1.8f, refr_geo_depth) * exp(-refr_geo_depth * 0.035f);
-        bg_col += float3(0.84f, 0.98f, 1.00f) * cRGB * (depth_fade * 0.95f * light_int);
-    }
 
     float3 trans = exp2(-opt_depth * 0.0016735262f * float3(75, 20, 8));
     float ndl_sun = saturate(dot(n_world, sun_dir));
