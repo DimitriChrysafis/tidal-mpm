@@ -11,7 +11,7 @@ OBJS := $(patsubst src/%.mm,build/%.o,$(SRCS))
 
 SHADERS := shaders/mpm_sort.metal shaders/mpm_p2g.metal shaders/mpm_grid_g2p.metal \
            shaders/bunny_fsi.metal shaders/render_scene.metal shaders/render_particles.metal \
-           shaders/render_ssfr.metal
+           shaders/render_ssfr.metal shaders/river_scene.metal
 AIRS := $(patsubst shaders/%.metal,build/%.air,$(SHADERS))
 
 .PHONY: all clean run
