@@ -40,7 +40,6 @@ static simd_float4x4 makeCubeView(simd_float3 eye, simd_float3 dir, simd_float3 
 }
 
 FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPixelFormat colorFormat,
-                             const std::vector<MeshVertex>& bunnyVerts,
                              const EnvironmentAssets& env)
     : device_(device), colorFormat_(colorFormat), env_(env) {
     for (uint32_t i = 0; i < kMaxInFlight; i++) {
@@ -56,13 +55,6 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
     // Point-sprite indirect draw: { vertexCount = visibleCount, instanceCount = 1, 0, 0 }
     DrawIndirectArgs initDraw = { 0u, 1u, 0u, 0u };
     memcpy(drawArgsBuf_.contents, &initDraw, sizeof(initDraw));
-
-    bunnyVertCount_ = (uint32_t)bunnyVerts.size();
-    size_t vbBytes = std::max<size_t>(sizeof(MeshVertex), bunnyVerts.size() * sizeof(MeshVertex));
-    bunnyVertBuf_ = [device newBufferWithLength:vbBytes options:MTLResourceStorageModeShared];
-    if (!bunnyVerts.empty()) {
-        memcpy(bunnyVertBuf_.contents, bunnyVerts.data(), bunnyVerts.size() * sizeof(MeshVertex));
-    }
 
     // Compute PSOs
     markPSO_            = makeComputePSO(device, library, @"mark_spheres");
@@ -105,15 +97,14 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         if (err) fprintf(stderr, "scenePSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
-    // 2. Canonical 69k-triangle Stanford Bunny PBR pipeline (Linear HDR)
     {
         MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_bunny"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_bunny"];
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_river"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_river"];
         rpd.colorAttachments[0].pixelFormat = hdrFmt;
         rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        bunnyPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "bunnyPSO error: %s\n", err.localizedDescription.UTF8String);
+        riverPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "riverPSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
     // 3. Particle spheres pipeline (Point sprites + conservative depth(greater), Linear HDR)
@@ -372,10 +363,9 @@ void FluidRenderer::encodeCull(id<MTLCommandBuffer> cmdBuf, id<MTLBuffer> posBuf
 void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
                                  MTLRenderPassDescriptor* viewPassDesc,
                                  id<MTLTexture> drawableTex,
-                                 id<MTLBuffer> bunnyBuffer,
+                                 const RiverScene& river,
                                  uint32_t numParticles,
                                  bool fluidMode,
-                                 bool drawBunny,
                                  uint32_t frameSlot) {
     uint32_t dw = (uint32_t)drawableTex.width;
     uint32_t dh = (uint32_t)drawableTex.height;
@@ -390,19 +380,14 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentTexture:env_.radiance atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        if (drawBunny && bunnyVertCount_ > 0) {
-            [enc setRenderPipelineState:bunnyPSO_];
-            [enc setDepthStencilState:depthLessWrite_];
-            [enc setCullMode:MTLCullModeBack];
-            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-            [enc setVertexBuffer:bunnyVertBuf_ offset:0 atIndex:0];
-            [enc setVertexBuffer:uBuf offset:0 atIndex:1];
-            [enc setVertexBuffer:bunnyBuffer offset:0 atIndex:2];
-            [enc setFragmentBuffer:uBuf offset:0 atIndex:1];
-            [enc setFragmentTexture:alpsEnvCube_ atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:bunnyVertCount_];
-            [enc setCullMode:MTLCullModeNone];
-        }
+        [enc setRenderPipelineState:riverPSO_];
+        [enc setDepthStencilState:depthLessWrite_];
+        [enc setVertexBuffer:uBuf offset:0 atIndex:0];
+        [enc setVertexBytes:&river length:sizeof(river) atIndex:1];
+        [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
+        [enc setFragmentBytes:&river length:sizeof(river) atIndex:1];
+        [enc setFragmentTexture:alpsEnvCube_ atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:324 instanceCount:RIVER_BOX_COUNT];
     };
 
     auto runBloomAndTonemap = [&](id<MTLTexture> hdrSrc) {
@@ -462,7 +447,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
     };
 
     if (!fluidMode || numParticles == 0) {
-        // Single pass: HDRI backdrop + Stanford Bunny + PBR particle droplets
+        // Single pass: HDRI backdrop + river + PBR particle droplets
         {
             MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
             rpd.colorAttachments[0].texture = hdrColorTex_;
@@ -491,7 +476,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         return;
     }
 
-    // Pass 1: HDRI backdrop + Stanford Bunny (Linear HDR)
+    // Pass 1: HDRI backdrop + river (Linear HDR)
     {
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = bgColorTex_;

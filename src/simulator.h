@@ -1,16 +1,15 @@
 #pragma once
 #import <Metal/Metal.h>
-#include "shared_types.h"
+#include "river_scene.h"
 #include <functional>
 
 class MLSMPMSimulator {
 public:
     static constexpr uint32_t kMaxInFlight = 3;
 
-    MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, id<MTLTexture> bunnySdfTex);
-
-    void resetTsunami(uint32_t targetParticles = DEFAULT_PARTICLES);
-    void spawnWave(uint32_t waveCount = WAVE_SPAWN_PARTICLES);
+    MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library);
+    void resetRiver();
+    RiverScene river = makeRiver();
 
     void step(id<MTLCommandBuffer> cmdBuf,
               float deltaTime,
@@ -19,27 +18,18 @@ public:
 
     id<MTLBuffer> activePosBuffer() const { return posBufs_[bufIdx_]; }
     id<MTLBuffer> activeVisFlagBuffer() const { return visFlagBufs_[bufIdx_]; }
-    id<MTLBuffer> bunnyBuffer() const { return bunnyBuf_; }
     uint32_t frameIndex() const { return frameIndex_; }
     bool consumeMarkAllFlag() {
         bool v = markAllPending_ || frameIndex_ <= 2u;
         markAllPending_ = false;
         return v;
     }
-    BunnyState readBunnyState() const;
 
     uint32_t numParticles = 0;
-    uint32_t targetParticles = DEFAULT_PARTICLES;
     float timeScale = 1.0f;
-    float bunnyDensity = 0.72f;
-    float waveSurge = 1.0f;
     float simTime = 0.0f;
 
 private:
-    void placeBunnyForTsunami();
-
-    id<MTLTexture> bunnySdfTex_;
-
     id<MTLBuffer> posBufs_[2];
     id<MTLBuffer> velBufs_[2];
     id<MTLBuffer> c03Bufs_[2];
@@ -61,10 +51,9 @@ private:
     id<MTLBuffer> b6IndirectBuf_;
 
     id<MTLBuffer> simParamsBufs_[kMaxInFlight];
-    id<MTLBuffer> bunnyBuf_;
-    id<MTLBuffer> bunnyStageBuf_;
 
-    id<MTLComputePipelineState> emitHistPSO_;
+    id<MTLBuffer> recycleBuf_;
+    id<MTLComputePipelineState> emitPSO_;
     id<MTLComputePipelineState> scanBlocksPSO_;
     id<MTLComputePipelineState> scanGroupsPSO_;
     id<MTLComputePipelineState> finalizeBinsPSO_;
@@ -77,14 +66,10 @@ private:
     id<MTLComputePipelineState> updateGridPSO_;
     id<MTLComputePipelineState> g2pSub0PSO_;
     id<MTLComputePipelineState> g2pSub1PSO_;
-    id<MTLComputePipelineState> updateBunnyPSO_;
 
     uint32_t bufIdx_ = 0;
     uint32_t frameIndex_ = 0;
+    float emitCarry_ = 0, recycleCarry_ = 0;
     bool needsFullClear_ = true;
-    bool histValid_ = false;
     bool markAllPending_ = true;
-    bool bunnyResetPending_ = true;
-    uint32_t pendingSpawnMode_ = 0;
-    uint32_t waveSeed_ = 0;
 };

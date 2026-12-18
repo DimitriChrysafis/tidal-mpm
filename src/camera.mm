@@ -29,12 +29,12 @@ static simd_float4x4 makePerspectiveRH_ZO(float fovY, float aspect, float nearZ,
     return m;
 }
 
-void OrbitCamera::reset(simd_float3 focusTarget) {
-    target = focusTarget;
-    yaw = 0.62f;
-    pitch = -0.34f;
-    distance = 175.0f;
-    followOffset = simd_make_float3(0.0f, 4.0f, 0.0f);
+void OrbitCamera::reset() {
+    target = simd_make_float3(136, 138, 155);
+    yaw = 0.64f;
+    pitch = -0.36f;
+    distance = 515.0f;
+    fovY = float(M_PI) / 4;
     rebuildMatrices();
 }
 
@@ -56,7 +56,6 @@ void OrbitCamera::pan(float dx, float dy) {
     simd_float3 up = simd_make_float3(invView.columns[1].x, invView.columns[1].y, invView.columns[1].z);
     simd_float3 delta = (-dx * right + dy * up) * scale;
     target += delta;
-    followOffset += delta;
     rebuildMatrices();
 }
 
@@ -78,16 +77,6 @@ void OrbitCamera::moveWASD(float forward, float right, float up, float dt) {
 
     simd_float3 delta = (fwd * forward + rgt * right + simd_make_float3(0.0f, up, 0.0f)) * spd;
     target += delta;
-    followOffset += delta;
-    rebuildMatrices();
-}
-
-void OrbitCamera::update(simd_float3 boatPos, float dt) {
-    if (followBoat) {
-        simd_float3 desired = boatPos + followOffset;
-        float alpha = 1.0f - std::exp(-5.0f * std::min(dt, 0.05f));
-        target = simd_mix(target, desired, alpha);
-    }
     rebuildMatrices();
 }
 

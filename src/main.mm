@@ -7,7 +7,6 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "shared_types.h"
-#include "bunny_mesh.h"
 #include "env_map.h"
 #include "camera.h"
 #include "simulator.h"
@@ -97,8 +96,7 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
                                          const MLSMPMSimulator& sim,
                                          uint32_t w, uint32_t h,
                                          float radius,
-                                         bool fluidMode,
-                                         int matMode) {
+                                         bool fluidMode) {
     RenderUniforms u = {};
     u.texel_size      = simd_make_float2(1.0f / (float)std::max(1u, w), 1.0f / (float)std::max(1u, h));
     u.sphere_diameter = radius * 2.0f;
@@ -109,16 +107,15 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
     u.inv_view        = cam.invView;
     u.camera_pos_time = simd_make_float4(cam.position.x, cam.position.y, cam.position.z, sim.simTime);
     u.light_params    = simd_make_float4(1.0f, 0.35f, 1.0f, 0.0f);
-    u.render_flags    = simd_make_float4(fluidMode ? 1.0f : 0.0f, (float)matMode, 0.0f, 0.0f);
+    u.render_flags    = simd_make_float4(fluidMode ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
     return u;
 }
 
 static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const std::string& outDir) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
-    BunnyAssets assets = loadStanfordBunnyAssets(device);
     EnvironmentAssets env = loadEnvironment(device, queue);
-    MLSMPMSimulator sim(device, library, assets.sdfTexture);
-    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, env);
+    MLSMPMSimulator sim(device, library);
+    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, env);
 
     const uint32_t W = 1600, H = 1000;
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -130,19 +127,14 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
     OrbitCamera cam;
     cam.setAspect((float)W, (float)H);
-    cam.followBoat = false;
-    cam.target = simd_make_float3(POOL_CENTER_X, 6.0f, POOL_CENTER_Z);
-    cam.yaw = 0.34f;
-    cam.pitch = -0.24f;
-    cam.distance = 520.0f;
-    cam.rebuildMatrices();
+    cam.reset();
 
-    const float radius = 0.72f;
+    const float radius = 0.78f;
     uint32_t slot = 0;
 
     auto stepOne = [&]() {
         uint32_t s = slot++ % FluidRenderer::kMaxInFlight;
-        RenderUniforms ru = makeRenderUniforms(cam, sim, W, H, radius, true, 0);
+        RenderUniforms ru = makeRenderUniforms(cam, sim, W, H, radius, true);
         renderer.updateUniforms(ru, s);
 
         bool markAll = sim.consumeMarkAllFlag();
@@ -152,7 +144,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
                      renderer.prepareCull(blit, n, s, sim.frameIndex(), markAll);
                  });
         renderer.encodeCull(cb, sim.activePosBuffer(), sim.activeVisFlagBuffer(), sim.numParticles, s);
-        renderer.encodeRender(cb, nil, offscreenTex, sim.bunnyBuffer(), sim.numParticles, true, true, s);
+        renderer.encodeRender(cb, nil, offscreenTex, sim.river, sim.numParticles, true, s);
         [cb commit];
         [cb waitUntilCompleted];
         return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -174,24 +166,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
                sim.numParticles, avgMs, 1000.0 / std::max(0.1, avgMs));
     };
 
-    runFrames(44, 10, "bunny_alps_2m.png");
-    for (int w = 0; w < 6; w++) {
-        sim.spawnWave(WAVE_SPAWN_PARTICLES);
-        for (int k = 0; k < 10; k++) {
-            (void)stepOne();
-        }
-    }
-    runFrames(30, 5, "bunny_alps_6m.png");
-
-    // Also verify underside look-UP view through the floating see-through water!
-    cam.target = simd_make_float3(POOL_CENTER_X, 30.0f, POOL_CENTER_Z);
-    cam.yaw = 0.38f;
-    cam.pitch = 0.42f;
-    cam.distance = 440.0f;
-    cam.rebuildMatrices();
-    (void)stepOne();
-    (void)stepOne();
-    saveBGRA8TexturePNG(device, queue, offscreenTex, outDir + "/bunny_alps_under.png");
+    runFrames(320, 280, "river.png");
     return 0;
 }
 
@@ -265,15 +240,13 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     NSTextField* _hudLabel;
     NSButton* _fluidCheck;
     NSButton* _pauseBtn;
-    NSSlider* _surgeSlider;
-    NSSlider* _densitySlider;
+    NSSlider* _slopeSlider;
     NSSlider* _slowSlider;
     NSSlider* _radiusSlider;
 
     bool _fluidMode;
     bool _paused;
     float _particleRadius;
-    int _matMode;
     bool _keys[256];
 
     std::chrono::steady_clock::time_point _lastFrameTime;
@@ -293,15 +266,13 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _queue = [_device newCommandQueue];
     _inFlightSem = dispatch_semaphore_create(FluidRenderer::kMaxInFlight);
     _frameSlot = 0;
-    BunnyAssets assets = loadStanfordBunnyAssets(_device);
     EnvironmentAssets env = loadEnvironment(_device, _queue);
-    _sim = std::make_unique<MLSMPMSimulator>(_device, library, assets.sdfTexture);
-    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, assets.vertices, env);
+    _sim = std::make_unique<MLSMPMSimulator>(_device, library);
+    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, env);
 
     _fluidMode = true;
     _paused = false;
-    _particleRadius = 0.72f;
-    _matMode = 0;
+    _particleRadius = 0.78f;
     memset(_keys, 0, sizeof(_keys));
     _fpsFrames = 0;
     _displayedFps = 120.0f;
@@ -325,13 +296,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _mtkView.delegate = self;
     _mtkView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    _camera.followBoat = false;
-    _camera.target = simd_make_float3(POOL_CENTER_X, 6.0f, POOL_CENTER_Z);
-    _camera.yaw = 0.34f;
-    _camera.pitch = -0.24f;
-    _camera.distance = 520.0f;
     _camera.setAspect(1440.0f, 900.0f);
-    _camera.rebuildMatrices();
+    _camera.reset();
 
     __weak AppDelegate* weakSelf = self;
     _mtkView.onMouseDrag = ^(float dx, float dy, BOOL isPan) {
@@ -351,20 +317,16 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         if (keyCode < 256) s->_keys[keyCode] = down;
         if (!down) return;
         NSString* c = [chars lowercaseString];
-        if ([c isEqualToString:@" "]) {
-            s->_sim->spawnWave(WAVE_SPAWN_PARTICLES);
-        } else if ([c isEqualToString:@"r"]) {
-            s->_sim->resetTsunami(DEFAULT_PARTICLES);
+        if ([c isEqualToString:@"r"]) {
+            [s onResetRiver:nil];
         } else if ([c isEqualToString:@"f"]) {
             s->_fluidMode = !s->_fluidMode;
             s->_fluidCheck.state = s->_fluidMode ? NSControlStateValueOn : NSControlStateValueOff;
         } else if ([c isEqualToString:@"p"]) {
             s->_paused = !s->_paused;
             s->_pauseBtn.title = s->_paused ? @"Resume (P)" : @"Pause (P)";
-        } else if ([c isEqualToString:@"h"]) {
-            s->_matMode = (s->_matMode + 1) % 4;
-        } else if ([c isEqualToString:@"m"]) {
-            s->_sim->timeScale = (s->_sim->timeScale > 0.35f) ? 0.18f : 1.0f;
+        } else if ([c isEqualToString:@"s"]) {
+            s->_sim->timeScale = (s->_sim->timeScale > 0.35f) ? 0.15f : 1.0f;
             s->_slowSlider.floatValue = s->_sim->timeScale;
         } else if (keyCode == 53) {
             [NSApp terminate:nil];
@@ -387,14 +349,14 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     pill.layer.cornerRadius = 8.0;
     pill.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
 
-    _hudLabel = [NSTextField labelWithString:@"120 FPS | 1.65M particles | Bunny Tsunami"];
+    _hudLabel = [NSTextField labelWithString:@"River Rapids"];
     _hudLabel.frame = NSMakeRect(10, 6, 340, 18);
     _hudLabel.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
     _hudLabel.textColor = [NSColor colorWithRed:0.88 green:0.96 blue:0.99 alpha:1.0];
     [pill addSubview:_hudLabel];
     [_mtkView addSubview:pill];
 
-    CGFloat pw = 236.0, ph = 308.0;
+    CGFloat pw = 236.0, ph = 238.0;
     NSVisualEffectView* panel = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(1440 - pw - 14, 900 - ph - 14, pw, ph)];
     panel.material = NSVisualEffectMaterialHUDWindow;
     panel.blendingMode = NSVisualEffectBlendingModeWithinWindow;
@@ -404,7 +366,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     panel.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
 
     CGFloat y = ph - 32;
-    _fluidCheck = [NSButton checkboxWithTitle:@"Photorealistic Water (F)" target:self action:@selector(onFluidToggle:)];
+    _fluidCheck = [NSButton checkboxWithTitle:@"Fluid Rendering (F)" target:self action:@selector(onFluidToggle:)];
     _fluidCheck.frame = NSMakeRect(12, y, pw - 24, 20);
     _fluidCheck.state = NSControlStateValueOn;
     [panel addSubview:_fluidCheck];
@@ -424,10 +386,9 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         return s;
     };
 
-    _surgeSlider   = addSlider(@"Wave Surge Strength", 0.50f, 1.50f, _sim->waveSurge);
-    _densitySlider = addSlider(@"Bunny Density (Float <-> Sink)", 0.40f, 1.80f, _sim->bunnyDensity);
-    _slowSlider    = addSlider(@"Slow Mode (M)", 0.05f, 1.0f, _sim->timeScale);
-    _radiusSlider  = addSlider(@"Particle Radius", 0.35f, 1.35f, _particleRadius);
+    _slopeSlider = addSlider(@"Slope (0° to 50°)", 0, 50, _sim->river.slope);
+    _slowSlider = addSlider(@"Slow Mode (S)", 0.05f, 1.0f, _sim->timeScale);
+    _radiusSlider = addSlider(@"Particle Radius", 0.30f, 1.60f, _particleRadius);
 
     auto addBtn = [&](NSString* title, CGFloat x, CGFloat w, SEL action) -> NSButton* {
         NSButton* b = [NSButton buttonWithTitle:title target:self action:action];
@@ -436,12 +397,10 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         [panel addSubview:b];
         return b;
     };
-    addBtn(@"Spawn Wave (Space)", 12, pw - 24, @selector(onSpawnWave:));
-    y -= 28;
-    addBtn(@"Bunny Material (H)", 12, pw - 24, @selector(onCycleMat:));
+    addBtn(@"Reset Planks", 12, pw - 24, @selector(onResetPlanks:));
     y -= 28;
     _pauseBtn = addBtn(@"Pause (P)", 12, (pw - 30) * 0.5, @selector(onPauseToggle:));
-    addBtn(@"Reset (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onResetTsunami:));
+    addBtn(@"Reset (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onResetRiver:));
 
     [_mtkView addSubview:panel];
 }
@@ -451,18 +410,13 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     [_window makeFirstResponder:_mtkView];
 }
 
-- (void)onSpawnWave:(id)sender {
-    _sim->spawnWave(WAVE_SPAWN_PARTICLES);
+- (void)onResetPlanks:(id)sender {
+    resetPlanks(_sim->river);
     [_window makeFirstResponder:_mtkView];
 }
 
-- (void)onResetTsunami:(id)sender {
-    _sim->resetTsunami(DEFAULT_PARTICLES);
-    [_window makeFirstResponder:_mtkView];
-}
-
-- (void)onCycleMat:(id)sender {
-    _matMode = (_matMode + 1) % 4;
+- (void)onResetRiver:(id)sender {
+    _sim->resetRiver();
     [_window makeFirstResponder:_mtkView];
 }
 
@@ -473,8 +427,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 }
 
 - (void)onSliderChanged:(id)sender {
-    _sim->waveSurge    = _surgeSlider.floatValue;
-    _sim->bunnyDensity = _densitySlider.floatValue;
+    setRiverSlope(_sim->river, std::round(_slopeSlider.floatValue * 2) * 0.5f);
     _sim->timeScale    = _slowSlider.floatValue;
     _particleRadius    = _radiusSlider.floatValue;
 }
@@ -498,8 +451,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     float dt = std::clamp(std::chrono::duration<float>(now - _lastFrameTime).count(), 0.001f, 0.05f);
     _lastFrameTime = now;
 
-    float fwd = (_keys[13] ? 1.0f : 0.0f) - (_keys[1] ? 1.0f : 0.0f);
-    float rgt = (_keys[2]  ? 1.0f : 0.0f) - (_keys[0] ? 1.0f : 0.0f);
+    float fwd = (_keys[126] ? 1.0f : 0.0f) - (_keys[125] ? 1.0f : 0.0f);
+    float rgt = (_keys[124] ? 1.0f : 0.0f) - (_keys[123] ? 1.0f : 0.0f);
     float up  = (_keys[14] ? 1.0f : 0.0f) - (_keys[12] ? 1.0f : 0.0f);
     if (fwd != 0.0f || rgt != 0.0f || up != 0.0f) {
         _camera.moveWASD(fwd, rgt, up, dt);
@@ -508,7 +461,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     uint32_t slot = _frameSlot++ % FluidRenderer::kMaxInFlight;
     uint32_t w = (uint32_t)drawable.texture.width;
     uint32_t h = (uint32_t)drawable.texture.height;
-    RenderUniforms ru = makeRenderUniforms(_camera, *_sim, w, h, _particleRadius, _fluidMode, _matMode);
+    RenderUniforms ru = makeRenderUniforms(_camera, *_sim, w, h, _particleRadius, _fluidMode);
     _renderer->updateUniforms(ru, slot);
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
@@ -532,7 +485,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     }
 
     _renderer->encodeRender(cb, view.currentRenderPassDescriptor, drawable.texture,
-                            _sim->bunnyBuffer(), _sim->numParticles, _fluidMode, true, slot);
+                            _sim->river, _sim->numParticles, _fluidMode, slot);
     [cb presentDrawable:drawable];
     [cb commit];
 
@@ -542,8 +495,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         _displayedFps = (float)_fpsFrames / fpsElapsed;
         _fpsFrames = 0;
         _fpsWindowStart = now;
-        _hudLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS | %.2fM particles | Bunny Tsunami",
-                                 _displayedFps, (float)_sim->numParticles * 1e-6f];
+        _hudLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS | %.2fM particles | River Rapids %.1f°",
+                                 _displayedFps, (float)_sim->numParticles * 1e-6f, _sim->river.slope];
     }
 }
 

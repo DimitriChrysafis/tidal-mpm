@@ -382,7 +382,6 @@ kernel void ssfr_thick_blur_v(
 // =========================================================================
 // 4. Photorealistic Linear-HDR Floating Sky-Water Composite
 //    Snell Double-Refraction + TIR + Crystal Alpine Beer-Lambert + HG SSS +
-//    Smith-GGX + Toksvig AA + Bunny/Wave SSR + Worley Foam + Jacobian Caustics
 // =========================================================================
 
 struct SsfrVsOut {
@@ -622,37 +621,10 @@ fragment float4 fs_ssfr_composite(
 
     float3 n_world_raw = normalize((u.inv_view * float4(n_view, 0.0f)).xyz);
 
-    // Invisible-Box Floating Liquid-Glass Polish:
-    // Smoothly flatten/bevel flat side walls & floating underside so they look like silky crystal glass!
-    float dx_min = world_pos.x - POOL_MIN_X;
-    float dx_max = POOL_MAX_X - world_pos.x;
-    float dz_min = world_pos.z - POOL_MIN_Z;
-    float dz_max = POOL_MAX_Z - world_pos.z;
-    float dy_bot = world_pos.y - POOL_FLOOR_Y;
-
-    float bw = r_world * 1.95f;
-    float wx0 = 1.0f - smoothstep(0.0f, bw, dx_min);
-    float wx1 = 1.0f - smoothstep(0.0f, bw, dx_max);
-    float wz0 = 1.0f - smoothstep(0.0f, bw, dz_min);
-    float wz1 = 1.0f - smoothstep(0.0f, bw, dz_max);
-    float wy0 = 1.0f - smoothstep(0.0f, bw * 1.4f, dy_bot);
-
-    float3 box_n = float3(-wx0 + wx1, -wy0, -wz0 + wz1);
-    float box_len = length(box_n);
-    float m_box = clamp(max(max(wx0, wx1), max(max(wz0, wz1), wy0)), 0.0f, 1.0f);
-    float3 n_world = n_world_raw;
-    bool is_underside = (wy0 > 0.35f) && (v_world.y < -0.05f);
-    if (box_len > 1e-3f) {
-        float3 f_dir = box_n / box_len;
-        float align = is_underside ? 1.0f : smoothstep(0.10f, 0.55f, dot(n_world_raw, f_dir));
-        float m_eff = m_box * align;
-        float3 tang = n_world_raw - f_dir * dot(n_world_raw, f_dir);
-        float tlen = length(tang);
-        if (tlen > 0.16f) tang *= (0.16f / tlen);
-        float3 n_glass = normalize(f_dir + tang * (is_underside ? 0.12f : 0.32f));
-        n_world = normalize(mix(n_world_raw, n_glass, m_eff * (is_underside ? 0.96f : 0.90f)));
-        m_box = m_eff;
-    }
+    float edge = min(world_pos.x - 18.8f, 209.2f - world_pos.x);
+    float m_box = (1 - smoothstep(0.0f, r_world * 1.95f, edge)) * smoothstep(0.1f, 0.55f, abs(n_world_raw.x));
+    float3 n_world = normalize(mix(n_world_raw, float3(sign(n_world_raw.x), 0, 0), m_box * 0.9f));
+    bool is_underside = n_world.y < -0.35f && v_world.y < -0.05f;
 
     // Capillary micro-ripples on open top free-surface only (never on flat glass sides or underside!)
     float top_surface = clamp(n_world.y, 0.0f, 1.0f) * (1.0f - m_box * 0.90f);
@@ -704,7 +676,6 @@ fragment float4 fs_ssfr_composite(
         uint2 cpix = uint2(clamp(int2(cuv * float2(dims)), int2(0), max_p));
         float ch0 = bg_depth_tex.read(cpix);
         float cd_min = linearize_depth(ch0, u);
-        // Check 1px cross only when nearby foreground geometry (Stanford Bunny) could bleed
         if (cd_min < d0 + 60.0f) {
             cd_min = min(cd_min, linearize_depth(bg_depth_tex.read(uint2(min(int2(cpix) + int2(1, 0), max_p))), u));
             cd_min = min(cd_min, linearize_depth(bg_depth_tex.read(uint2(max(int2(cpix) - int2(1, 0), int2(0)))), u));
@@ -744,13 +715,10 @@ fragment float4 fs_ssfr_composite(
         bg_col = mix(bg_col, water_alpine_env(refr_dir_w, sun_dir, t, foam_smooth * 0.25f, alps_cube, true), cube_fb);
     }
 
-    // Recompute optical depth from refracted background depth to keep bunny edges clean
     float refr_geo_depth = max(0.0f, final_bg_d - d0);
     float opt_depth = min(refr_geo_depth, max(thick_est, 0.06f));
 
     // =========================================================================
-    // Chromatic Underwater Caustics on Submerged Stanford Bunny
-    // Only fires on nearby submerged geometry (Bunny < 65 units), never distant Alps!
     // =========================================================================
     if (final_bg_hw < 0.9990f && refr_geo_depth < 65.0f && refr_geo_depth > 0.14f) {
         float3 bg_vp = view_pos_from_depth(refr_uv, final_bg_d, u);
@@ -826,7 +794,6 @@ fragment float4 fs_ssfr_composite(
     float3 refl_dir = reflect(-v_world, n_world);
     float3 env_col = water_alpine_env(refl_dir, sun_dir, t, rough, alps_cube, true);
 
-    // Fast Gated 6+2 View-Space SSR for Floating Stanford Bunny & Wave Walls
     if (fresnel > 0.055f && top_surface > 0.45f && foam_smooth < 0.45f && !is_underside) {
         float3 rd_ssr = reflect(I_v, n_view_rip);
         if (rd_ssr.z < 0.80f) {
@@ -891,17 +858,15 @@ fragment float4 fs_ssfr_composite(
                     + ggx_lobe(n_world, v_world, sun_dir, float3(1.0f, 0.98f, 0.93f), a_broad, 2.2f * light_int)
                     + ggx_lobe(n_world, v_world, fill_dir, float3(0.75f, 0.88f, 1.0f), 0.36f,  0.55f * light_int);
 
-    // Subtle waterline contact meniscus darkening + rim gleam where water meets the Stanford Bunny
-    float bunny_meniscus = (final_bg_hw < 0.9990f && refr_geo_depth < 12.0f)
-                         ? exp(-refr_geo_depth * 1.8f) * exp(-fabs(world_pos.y - POOL_WATER_Y) * 0.45f)
+    float meniscus = (final_bg_hw < 0.9990f && refr_geo_depth < 12.0f)
+                         ? exp(-refr_geo_depth * 1.8f)
                          : 0.0f;
 
     float3 water_col = mix(body_col, env_col, clamp(fresnel, 0.02f, 0.94f)) + spec_col;
-    water_col *= (1.0f - 0.24f * bunny_meniscus);
-    water_col += float3(0.85f, 0.95f, 1.00f) * (bunny_meniscus * pow(1.0f - ndv, 3.0f) * 0.55f * light_int);
+    water_col *= (1.0f - 0.24f * meniscus);
+    water_col += float3(0.85f, 0.95f, 1.00f) * (meniscus * pow(1.0f - ndv, 3.0f) * 0.55f * light_int);
 
     // =========================================================================
-    // Organic Wispy Whitecap Foam (ONLY on violent breaking crests & bunny splashes!)
     // Zero Voronoi tiling — domain-warped FBM streaks + milky aerated crests
     // =========================================================================
     float crest_cue  = smoothstep(0.38f, 0.92f, curvature);
@@ -941,7 +906,7 @@ fragment float4 fs_ssfr_composite(
         float thick_fade = clamp(0.32f + thick_raw * 1.8f, 0.32f, 1.0f);
         rim_cov = cover * thick_fade;
     }
-    float edge_alpha = max(smoothstep(0.0f, mix(0.14f, 0.04f, m_box), opt_depth) * rim_cov, bunny_meniscus * 0.85f);
+    float edge_alpha = max(smoothstep(0.0f, mix(0.14f, 0.04f, m_box), opt_depth) * rim_cov, meniscus * 0.85f);
     return float4(mix(bg_unrefracted, water_col, clamp(edge_alpha, 0.0f, 1.0f)), 1.0f);
 }
 
@@ -1035,7 +1000,6 @@ fragment float4 fs_tonemap_agx(
 
     float3 col = hdr + bloom * 0.32f;
 
-    // Subtle cinema edge vignette keeping floating water & bunny luminous in center
     float aspect = u.texel_size.y / max(u.texel_size.x, 1e-5f);
     float2 vc = (in.uv - 0.5f) * float2(aspect, 1.0f);
     float vig = 1.0f - 0.12f * smoothstep(0.12f, 0.92f, dot(vc, vc));

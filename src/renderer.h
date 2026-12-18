@@ -10,7 +10,6 @@ public:
     static constexpr uint32_t kMaxInFlight = 3;
 
     FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPixelFormat colorFormat,
-                  const std::vector<MeshVertex>& bunnyVerts,
                   const EnvironmentAssets& env);
 
     void resize(uint32_t width, uint32_t height);
@@ -23,10 +22,9 @@ public:
     void encodeRender(id<MTLCommandBuffer> cmdBuf,
                       MTLRenderPassDescriptor* viewPassDesc,
                       id<MTLTexture> drawableTex,
-                      id<MTLBuffer> bunnyBuffer,
+                      const RiverScene& river,
                       uint32_t numParticles,
                       bool fluidMode,
-                      bool drawBunny,
                       uint32_t frameSlot);
 
     void updateUniforms(const RenderUniforms& u, uint32_t frameSlot);
@@ -47,9 +45,6 @@ private:
     id<MTLBuffer> coarseBuf_;
     id<MTLBuffer> visibleBuf_;
     id<MTLBuffer> drawArgsBuf_;
-    id<MTLBuffer> bunnyVertBuf_;
-    uint32_t bunnyVertCount_ = 0;
-
     // HDRI backdrop & baked 1024x1024x6 reflection cubemap
     EnvironmentAssets env_;
     id<MTLTexture> alpsEnvCube_ = nil;
@@ -69,7 +64,7 @@ private:
 
     // Render pipelines
     id<MTLRenderPipelineState> scenePSO_;
-    id<MTLRenderPipelineState> bunnyPSO_;
+    id<MTLRenderPipelineState> riverPSO_;
     id<MTLRenderPipelineState> spherePSO_;
     id<MTLRenderPipelineState> fluidDepthPSO_;
     id<MTLRenderPipelineState> fluidThickPSO_;

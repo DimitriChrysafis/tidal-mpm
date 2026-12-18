@@ -338,22 +338,12 @@ inline float3x3 compute_affine_momentum(
     float3x3 C,
     float dt
 ) {
-    const float stiffness    = 2.4f;
-    const float rest_density = 2.30f;
-    const float viscosity    = 0.14f;
-
-    float volume   = 1.0f / max(density, 0.25f);
-    float ratio    = min(density / rest_density, 2.4f);
-    float r2       = ratio * ratio;
-    // Strictly non-negative pressure prevents tensile clumping / dimples on calm glass surfaces
-    float pressure = max(0.0f, stiffness * (r2 * r2 - 1.0f));
-
-    float3x3 stress = viscosity * (C + transpose(C));
-    stress[0][0] -= pressure;
-    stress[1][1] -= pressure;
-    stress[2][2] -= pressure;
-
-    return C + (-4.0f * dt * volume) * stress;
+    float volume = 1.0f / max(density, 1e-4f);
+    float ratio = min(density / 4.0f, 3.0f);
+    float r2 = ratio * ratio;
+    float pressure = 3.0f * max(0.0f, r2 * r2 * ratio - 1.0f);
+    float alpha = min(volume * 4.0f * dt * 0.1f, 0.45f);
+    return C - alpha * (C + transpose(C)) + float3x3(volume * 4.0f * dt * pressure);
 }
 
 inline float3x3 unpack_cmat(float4 c03, float4 c47, float c22) {
@@ -394,7 +384,7 @@ kernel void p2g_2_sub0(
 
     int3 b      = decode_b6(bin);
     int3 origin = b * 6 - int3(1);
-    float dt    = 0.20f * params.time_scale;
+    float dt    = params.sim_dt;
 
     threadgroup float      s_mass[576];
     threadgroup atomic_int s_px[576];
@@ -530,7 +520,7 @@ kernel void p2g_2_sub1(
 
     int3 b      = decode_b6(bin);
     int3 origin = b * 6 - int3(2);
-    float dt    = 0.20f * params.time_scale;
+    float dt    = params.sim_dt;
 
     threadgroup float      s_mass[1000];
     threadgroup atomic_int s_px[1000];

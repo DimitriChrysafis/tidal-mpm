@@ -1,24 +1,4 @@
-// =========================================================================
-// mpm_grid_g2p.metal — Large Pool Grid Update + Exact 3D-SDF Stanford Bunny Coupling & G2P
-// =========================================================================
-//
-// update_grid (indirect dispatch: curr_indirect, threadgroup: 8x8x4 = 256):
-//   buffer(0): device int4*                     cells
-//   buffer(1): device const uint*               active_blocks
-//   buffer(2): constant SimParams&              params
-//   buffer(3): constant BunnyState&             bunny
-//   texture(0): texture3d<float, access::sample> bunny_sdf_tex
-//
-// g2p_sub0 (indirect dispatch: b6_indirect, threadgroup: 128, 8^3 tile):
-//   buffer(0..8): pos, vel, c03, c47, bin_ranges, active_b6, cells, params, bunny
-//   texture(0):   bunny_sdf_tex
-//
-// g2p_sub1 (indirect dispatch: b6_indirect, threadgroup: 128, 10^3 tile + fused B6 histogram):
-//   buffer(0..8): pos, vel, c03, c47, bin_ranges, active_b6, cells, params, bunny
-//   buffer(9):    device atomic_uint* b6_counts (next frame histogram!)
-//   texture(0):   bunny_sdf_tex
-
-#include "common.metal"
+#include "river_sdf.h"
 
 inline uint cell_index(int x, int y, int z) {
     return uint(((x * GRID_Y) + y) * GRID_Z + z);
@@ -32,15 +12,11 @@ inline int3 decode_b6(uint bin) {
     return int3(bx, by, bz);
 }
 
-// -------------------------------------------------------------------------
-// Update Grid: gravity, exact 3D-SDF Stanford Bunny impact/displacement, solid pool walls
-// -------------------------------------------------------------------------
 kernel void update_grid(
     device int4* cells                           [[buffer(0)]],
     device const uint* active_blks               [[buffer(1)]],
     constant SimParams& params                   [[buffer(2)]],
-    constant BunnyState& bunny                   [[buffer(3)]],
-    texture3d<float, access::sample> sdf_tex     [[texture(0)]],
+    uint lane                                    [[thread_index_in_simdgroup]],
     uint wg_id                                   [[threadgroup_position_in_grid]],
     uint lid                                     [[thread_index_in_threadgroup]]
 ) {
@@ -52,14 +28,9 @@ kernel void update_grid(
     int by  = tmp % BLOCKS_Y;
     int bx  = tmp / BLOCKS_Y;
 
-    float ts     = params.time_scale;
-    float sim_dt = 0.20f * ts;
-
-    // Workgroup bounding-sphere cull for Stanford Bunny 3D SDF (95%+ blocks skip bunny!)
-    float S = bunny.pos_scale.w;
-    float3 blk_center = float3(float(bx * 8 + 4), float(by * 8 + 4), float(bz * 8 + 4));
-    bool near_bunny = (params.bunny_enabled > 0.5f) && (S > 1.0f) &&
-                      (length(blk_center - bunny.pos_scale.xyz) < (0.72f * S + 8.5f));
+    constant RiverScene& r = params.river;
+    float3 center = float3(bx, by, bz) * 8 + 4;
+    uint mask = river_mask(center, 7.4f, lane, r);
 
     int lz  = int(lid & 7u);
     int ly  = int((lid >> 3u) & 7u);
@@ -70,7 +41,7 @@ kernel void update_grid(
     float fy = float(gy) + 0.5f;
     float fz = float(gz) + 0.5f;
 
-    float g_step = -0.34f * sim_dt;
+    float g_step = -0.34f * params.sim_dt;
 
     for (int pass = 0; pass < 2; pass++) {
         int gx = bx * 8 + lx0 + pass * 4;
@@ -83,47 +54,23 @@ kernel void update_grid(
         float3 v = float3(raw.xyz) / float(raw.w);
         v.y += g_step;
 
-        if (near_bunny) {
-            float sd = bunny_sdf_world(p, bunny, sdf_tex);
-            if (sd < 1.15f) {
-                float3 n = bunny_normal_world(p, bunny, sdf_tex);
-                float3 vb = clamp(bunny_point_velocity(p, bunny), float3(-5.2f), float3(5.2f));
-                float3 v_rel = v - vb;
-                float vn = dot(v_rel, n);
-                if (sd < 0.65f) {
-                    if (vn < 0.0f) {
-                        v_rel -= vn * n;
-                    }
-                    float pen = clamp(0.65f - sd, 0.0f, 1.2f);
-                    float impact_boost = 0.35f + 0.30f * clamp(length(vb), 0.0f, 4.0f);
-                    v_rel += n * (pen * impact_boost * ts);
-                    v_rel *= (1.0f - 0.05f * ts);
-                    v = v_rel + vb;
-                } else {
-                    float w_bl = (1.15f - sd) * (0.10f * ts);
-                    v = mix(v, vb, w_bl);
-                }
+        if (mask) {
+            float4 hit = river_hit(p, deck_point(p, r), mask, 0.75f, r);
+            if (hit.w < 0.75f) {
+                float3 obs = obstacle_velocity(p, r);
+                float vn = dot(v - obs, hit.xyz);
+                if (vn < 0) v = (v - obs - vn * hit.xyz) * (1 - 0.014f * params.time_scale) + obs;
             }
         }
-
-        // Solid 4-walled architectural pool boundaries
-        if (fy <= POOL_FLOOR_Y + 0.5f && v.y < 0.0f) v.y = 0.0f;
-        if (fy >= float(GRID_Y - 3) && v.y > 0.0f)   v.y = 0.0f;
-        if (fx <= POOL_MIN_X + 0.5f && v.x < 0.0f)   v.x = 0.0f;
-        if (fx >= POOL_MAX_X - 0.5f && v.x > 0.0f)   v.x = 0.0f;
-        if (fz <= POOL_MIN_Z + 0.5f && v.z < 0.0f)   v.z = 0.0f;
-        if (fz >= POOL_MAX_Z - 0.5f && v.z > 0.0f)   v.z = 0.0f;
-
-        float vlen = length(v);
-        if (vlen > 5.4f) v *= (5.4f / vlen);
+        if (gx < 2 || gx > BOX_X - 3) v.x = 0;
+        if (gy < 2 || gy > BOX_Y - 3) v.y = 0;
+        if (gz < 2 || gz > BOX_Z - 3) v.z = 0;
+        if (dot(v, v) > 36) v *= 6 * rsqrt(dot(v, v));
 
         cells[cidx] = int4(int3(round(v * FP_MULT)), raw.w);
     }
 }
 
-// -------------------------------------------------------------------------
-// Helper: particle advection, Bunny 3D-SDF push-out, pool containment & store
-// -------------------------------------------------------------------------
 inline float3 finalize_g2p_particle(
     uint p,
     float3 pos,
@@ -132,11 +79,8 @@ inline float3 finalize_g2p_particle(
     float3 b0,
     float3 b1,
     float3 b2,
-    float ts,
-    float sim_dt,
-    bool near_bunny,
-    constant BunnyState& bunny,
-    texture3d<float, access::sample> sdf_tex,
+    uint mask,
+    constant SimParams& params,
     device float4* pos_buf,
     device half4* vel_buf,
     device half4* c03_buf,
@@ -146,63 +90,43 @@ inline float3 finalize_g2p_particle(
     float3 c1 = clamp(4.0f * b1, float3(-20.0f), float3(20.0f));
     float3 c2 = clamp(4.0f * b2, float3(-20.0f), float3(20.0f));
 
-    float vlen = length(vel);
-    if (vlen > 5.4f) vel *= (5.4f / vlen);
-
+    constant RiverScene& r = params.river;
+    float sim_dt = params.sim_dt;
+    float ts = params.time_scale;
+    if (dot(vel, vel) > 17.64f) vel *= 4.2f * rsqrt(dot(vel, vel));
     pos += vel * sim_dt;
-
-    float foam_imp = 0.0f;
-    if (near_bunny) {
-        float sd = bunny_sdf_world(pos, bunny, sdf_tex);
-        if (sd < 0.45f) {
-            float3 n = bunny_normal_world(pos, bunny, sdf_tex);
-            float push = min(0.45f - sd, 1.15f);
-            pos += n * push;
-            float3 vb = clamp(bunny_point_velocity(pos, bunny), float3(-5.2f), float3(5.2f));
-            float3 v_rel = vel - vb;
-            float vn = dot(v_rel, n);
-            if (vn < 0.0f) {
-                foam_imp = clamp(-vn * 0.42f, 0.0f, 1.0f);
-                vel = (v_rel - 1.12f * vn * n) * (1.0f - 0.03f * ts) + vb;
+    float foam_imp = 0;
+    float3 q = deck_point(pos, r);
+    if (mask) {
+        float4 hit = river_hit(pos, q, mask, 0.65f, r);
+        if (hit.w < 0.65f) {
+            pos += hit.xyz * (0.65f - hit.w);
+            float3 obs = obstacle_velocity(pos, r);
+            float vn = dot(vel - obs, hit.xyz);
+            if (vn < 0) {
+                foam_imp = saturate(-vn * 0.42f);
+                vel = (vel - obs - vn * hit.xyz) * (1 - 0.02f * ts) + obs;
             }
+            q = deck_point(pos, r);
         }
     }
-
-    if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z)) {
-        pos = float3(POOL_CENTER_X, POOL_FLOOR_Y + 8.0f, POOL_CENTER_Z);
-        vel = float3(0.0f);
-        c0 = float3(0.0f); c1 = float3(0.0f); c2 = float3(0.0f);
+    if (pos.x < 18.8f) { pos.x = 18.8f; vel.x = abs(vel.x) * 0.35f; }
+    if (pos.x > 209.2f) { pos.x = 209.2f; vel.x = -abs(vel.x) * 0.35f; }
+    if (pos.z < r.top_z - 15.35f) {
+        pos.z = r.top_z - 15.35f;
+        if (vel.z < 0) vel.z *= -0.35f;
     }
-
-    if (pos.x < POOL_MIN_X + 0.35f) {
-        pos.x = POOL_MIN_X + 0.35f;
-        if (vel.x < 0.0f) vel.x *= -0.15f;
-    } else if (pos.x > POOL_MAX_X - 0.35f) {
-        pos.x = POOL_MAX_X - 0.35f;
-        if (vel.x > 0.0f) vel.x *= -0.15f;
+    if (abs(q.z) < 135.5f && q.y < 0.55f) {
+        float3 n = float3(0, r.cosine, r.sine);
+        pos += n * (0.55f - q.y);
+        vel -= n * (1.15f * min(dot(vel, n), 0.0f));
     }
-    if (pos.z < POOL_MIN_Z + 0.35f) {
-        pos.z = POOL_MIN_Z + 0.35f;
-        if (vel.z < 0.0f) vel.z *= -0.15f;
-    } else if (pos.z > POOL_MAX_Z - 0.35f) {
-        pos.z = POOL_MAX_Z - 0.35f;
-        if (vel.z > 0.0f) vel.z *= -0.15f;
-    }
-    if (pos.y < POOL_FLOOR_Y + 0.35f) {
-        pos.y = POOL_FLOOR_Y + 0.35f;
-        if (vel.y < 0.0f) vel.y *= -0.12f;
-    } else if (pos.y > float(GRID_Y - 3)) {
-        pos.y = float(GRID_Y - 3);
-        if (vel.y > 0.0f) vel.y = 0.0f;
-    }
+    constexpr float3 box(BOX_X, BOX_Y, BOX_Z);
+    pos = clamp(pos, float3(2), box - 2.5f);
+    float3 next = pos + vel * (sim_dt * 3);
+    vel += 0.3f * ts * (clamp(next, float3(3), box - 4) - next);
 
     float spd_out = length(vel);
-    if (spd_out > 5.4f) {
-        vel *= (5.4f / spd_out);
-        spd_out = 5.4f;
-    }
-
-    // Zero-bandwidth kinematic MPM foam energy from C-matrix vorticity, shear, divergence & bunny impact
     float theta = c0.x + c1.y + c2.z;
     float3 omega = float3(c1.z - c2.y, c2.x - c0.z, c0.y - c1.x);
     float om2 = dot(omega, omega);
@@ -234,10 +158,9 @@ kernel void g2p_sub0(
     device const uint* active_b6                 [[buffer(5)]],
     device const int4* cells                     [[buffer(6)]],
     constant SimParams& params                   [[buffer(7)]],
-    constant BunnyState& bunny                   [[buffer(8)]],
-    texture3d<float, access::sample> sdf_tex     [[texture(0)]],
     uint wg_id                                   [[threadgroup_position_in_grid]],
-    uint lid                                     [[thread_index_in_threadgroup]]
+    uint lid                                     [[thread_index_in_threadgroup]],
+    uint lane                                    [[thread_index_in_simdgroup]]
 ) {
     uint bin    = active_b6[wg_id];
     uint2 range = bin_ranges[bin];
@@ -267,12 +190,7 @@ kernel void g2p_sub0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float ts     = params.time_scale;
-    float sim_dt = 0.20f * ts;
-    float S      = bunny.pos_scale.w;
-    float3 bin_center = float3(b * 6 + int3(3));
-    bool near_bunny = (params.bunny_enabled > 0.5f) && (S > 1.0f) &&
-                      (length(bin_center - bunny.pos_scale.xyz) < (0.72f * S + 9.0f));
+    uint mask = river_mask(float3(b * 6 + 3), 7.25f, lane, params.river);
 
     for (uint p = range.x + lid; p < range.y; p += 128u) {
         float4 pw  = pos_buf[p];
@@ -314,8 +232,8 @@ kernel void g2p_sub0(
             }
         }
 
-        (void)finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, ts, sim_dt, near_bunny,
-                                    bunny, sdf_tex, pos_buf, vel_buf, c03_buf, c47_buf);
+        (void)finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, mask, params,
+                                   pos_buf, vel_buf, c03_buf, c47_buf);
     }
 }
 
@@ -332,9 +250,7 @@ kernel void g2p_sub1(
     device const uint* active_b6                 [[buffer(5)]],
     device const int4* cells                     [[buffer(6)]],
     constant SimParams& params                   [[buffer(7)]],
-    constant BunnyState& bunny                   [[buffer(8)]],
     device atomic_uint* b6_counts                [[buffer(9)]],
-    texture3d<float, access::sample> sdf_tex     [[texture(0)]],
     uint wg_id                                   [[threadgroup_position_in_grid]],
     uint lid                                     [[thread_index_in_threadgroup]],
     uint lane                                    [[thread_index_in_simdgroup]]
@@ -372,12 +288,7 @@ kernel void g2p_sub1(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float ts     = params.time_scale;
-    float sim_dt = 0.20f * ts;
-    float S      = bunny.pos_scale.w;
-    float3 bin_center = float3(b * 6 + int3(3));
-    bool near_bunny = (params.bunny_enabled > 0.5f) && (S > 1.0f) &&
-                      (length(bin_center - bunny.pos_scale.xyz) < (0.72f * S + 10.0f));
+    uint mask = river_mask(float3(b * 6 + 3), 8.15f, lane, params.river);
 
     uint n_iters = (range.y - range.x + 127u) >> 7u;
     for (uint iter = 0u; iter < n_iters; iter++) {
@@ -456,8 +367,8 @@ kernel void g2p_sub1(
                 }
             }
 
-            float3 new_pos = finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, ts, sim_dt, near_bunny,
-                                                   bunny, sdf_tex, pos_buf, vel_buf, c03_buf, c47_buf);
+            float3 new_pos = finalize_g2p_particle(p, pos, foam_old, vel, b0, b1, b2, mask, params,
+                                   pos_buf, vel_buf, c03_buf, c47_buf);
 
             int3 nb3 = clamp(int3(floor(new_pos)) / 6, int3(0), int3(B6_X - 1, B6_Y - 1, B6_Z - 1));
             int3 hd  = nb3 - b + int3(1);
