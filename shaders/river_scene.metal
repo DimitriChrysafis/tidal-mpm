@@ -92,5 +92,5 @@ fragment float4 fs_river(RiverVertex in [[stage_in]], constant RenderUniforms& u
         else if (int(i) == r.selected) color += float3(1, 0.78, 0.22) * (0.12f + 0.55f * edge);
         else if (int(i) == r.hovered) color += float3(0.26, 0.82, 1) * (0.08f + 0.48f * edge);
     }
-    return float4(color, 1);
+    return float4(pow(max(color, 0.0f), float3(2.2f)), 1);
 }

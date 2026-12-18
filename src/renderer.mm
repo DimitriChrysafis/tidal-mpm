@@ -105,6 +105,10 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
         riverPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
         if (err) fprintf(stderr, "riverPSO error: %s\n", err.localizedDescription.UTF8String);
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_duck"];
+        duckPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "duckPSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
     // 3. Particle spheres pipeline (Point sprites + conservative depth(greater), Linear HDR)
@@ -364,6 +368,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
                                  MTLRenderPassDescriptor* viewPassDesc,
                                  id<MTLTexture> drawableTex,
                                  const RiverScene& river,
+                                 id<MTLBuffer> ducks, id<MTLBuffer> duckArgs,
                                  uint32_t numParticles,
                                  bool fluidMode,
                                  uint32_t frameSlot) {
@@ -388,6 +393,15 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentBytes:&river length:sizeof(river) atIndex:1];
         [enc setFragmentTexture:alpsEnvCube_ atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:324 instanceCount:RIVER_BOX_COUNT];
+
+        if (numParticles) {
+            [enc setRenderPipelineState:duckPSO_];
+            [enc setCullMode:MTLCullModeBack];
+            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+            [enc setVertexBuffer:ducks offset:0 atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:duckArgs indirectBufferOffset:0];
+            [enc setCullMode:MTLCullModeNone];
+        }
     };
 
     auto runBloomAndTonemap = [&](id<MTLTexture> hdrSrc) {

@@ -144,7 +144,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
                      renderer.prepareCull(blit, n, s, sim.frameIndex(), markAll);
                  });
         renderer.encodeCull(cb, sim.activePosBuffer(), sim.activeVisFlagBuffer(), sim.numParticles, s);
-        renderer.encodeRender(cb, nil, offscreenTex, sim.river, sim.numParticles, true, s);
+        renderer.encodeRender(cb, nil, offscreenTex, sim.river, sim.ducks(), sim.duckArgs(), sim.numParticles, true, s);
         [cb commit];
         [cb waitUntilCompleted];
         return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -485,7 +485,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     }
 
     _renderer->encodeRender(cb, view.currentRenderPassDescriptor, drawable.texture,
-                            _sim->river, _sim->numParticles, _fluidMode, slot);
+                            _sim->river, _sim->ducks(), _sim->duckArgs(),
+                            _sim->numParticles, _fluidMode, slot);
     [cb presentDrawable:drawable];
     [cb commit];
 

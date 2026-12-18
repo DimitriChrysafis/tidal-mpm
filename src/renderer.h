@@ -23,6 +23,7 @@ public:
                       MTLRenderPassDescriptor* viewPassDesc,
                       id<MTLTexture> drawableTex,
                       const RiverScene& river,
+                      id<MTLBuffer> ducks, id<MTLBuffer> duckArgs,
                       uint32_t numParticles,
                       bool fluidMode,
                       uint32_t frameSlot);
@@ -65,6 +66,7 @@ private:
     // Render pipelines
     id<MTLRenderPipelineState> scenePSO_;
     id<MTLRenderPipelineState> riverPSO_;
+    id<MTLRenderPipelineState> duckPSO_;
     id<MTLRenderPipelineState> spherePSO_;
     id<MTLRenderPipelineState> fluidDepthPSO_;
     id<MTLRenderPipelineState> fluidThickPSO_;
