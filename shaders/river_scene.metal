@@ -80,7 +80,10 @@ fragment float4 fs_river(RiverVertex in [[stage_in]], constant RenderUniforms& u
         }
     }
     float rim = saturate(1 - dot(n, v));
-    float spec = pow(saturate(dot(n, normalize(l + v))), 40.0f) * mix(0.22f, 0.95f, metalness) * shadow;
+    float3 hv = l + v;
+    float hlen2 = dot(hv, hv);
+    float nh = hlen2 > 1e-8f ? saturate(dot(n, hv * rsqrt(hlen2))) : 0.0f;
+    float spec = pow(nh, 40.0f) * mix(0.22f, 0.95f, metalness) * shadow;
     float3 lit = albedo * (float3(0.35, 0.39, 0.44) * ao + float3(1, 0.98, 0.94) * saturate(dot(n, l)) * 0.85f * shadow
                          + float3(0.58, 0.70, 0.84) * saturate(dot(n, fill)) * 0.3f);
     constexpr sampler samp(filter::linear);

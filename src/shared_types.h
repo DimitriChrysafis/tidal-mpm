@@ -42,7 +42,7 @@ using namespace metal;
 #define NUM_B6 (B6_X * B6_Y * B6_Z)
 #define NUM_B6_GROUPS ((NUM_B6 + 1023) / 1024)
 
-#define FP_MULT 1048576.0f
+#define FP_MULT 65536.0f
 #define INV_FP_MULT (1.0f / FP_MULT)
 
 #define POOL_CENTER_X 180.0f

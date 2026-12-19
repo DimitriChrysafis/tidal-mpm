@@ -52,6 +52,7 @@ public:
 private:
     id<MTLDevice> device_;
     uint32_t maxParticles_ = kDefaultParticles;
+    uint32_t initParticles_ = kDefaultParticles;
     uint32_t capacity_ = kDefaultParticles;
     uint32_t activeBinsCap_ = 0;
     uint32_t pendingGrowCap_ = 0;

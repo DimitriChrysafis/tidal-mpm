@@ -180,6 +180,12 @@ kernel void update_grid(
 
     int4 mv = *(device const int4*)&brick_mass->cells[cidx0];
     if (mv.x <= 0 && mv.y <= 0 && mv.z <= 0 && mv.w <= 0) {
+        if ((mv.x | mv.y | mv.z | mv.w) != 0) {
+            *(device int4*)&brick_mass->cells[cidx0] = int4(0);
+            *(device int4*)&brick_vel->bricks[slot].vx[loc0] = int4(0);
+            *(device int4*)&brick_vel->bricks[slot].vy[loc0] = int4(0);
+            *(device int4*)&brick_vel->bricks[slot].vz[loc0] = int4(0);
+        }
         device uint4* dst = (device uint4*)&brick_vel_f16->cells[cidx0];
         dst[0] = uint4(0u);
         dst[1] = uint4(0u);
@@ -234,7 +240,7 @@ kernel void update_grid(
                 if (v2 > 36) v *= 6 * rsqrt(v2);
                 vh = half3(v);
             }
-            half mw = (m > 314572) ? half(float(m) * INV_FP_MULT) : 0.0h;
+            half mw = (m > int(0.3f * FP_MULT)) ? half(float(m) * INV_FP_MULT) : 0.0h;
             res = half4(vh, mw);
         }
         if (k < 2) out01[k] = res;

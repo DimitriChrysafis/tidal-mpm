@@ -38,7 +38,7 @@ kernel void emit_river(device uint2* positions [[buffer(0)]],
     uint x = pcg(seed ^ (add ? 26699u : 0x517cc1b7u)), y = pcg(x), z = pcg(y);
     float3 u = float3(x, y, z) * (1.0f / 4294967296.0f);
     float3 pos, v;
-    if (add && params.emit_mode == 1u) {
+    if (add && (params.emit_mode & 1u) == 1u) {
         float qz = -90.0f + u.z * 78.0f;
         float qy_cap = min(62.0f, max(24.0f, (124.0f + qz * r.sine) / max(r.cosine, 0.5f)));
         float qy_lo = max(12.0f, qy_cap - 24.0f);
@@ -60,9 +60,11 @@ kernel void emit_river(device uint2* positions [[buffer(0)]],
     positions[p] = pack_q(qp, encode_speed9(length(v)));
     vel_c[p] = uint4(as_type<uint>(half2(half(v.x), half(v.y))), uint(as_type<ushort>(half(v.z))), 0u, 0u);
     atomic_fetch_or_explicit(&visible[p >> 5u], 1u << (p & 31u), memory_order_relaxed);
-    // G2P already counted all survivors. Move only the recycled entries.
-    if (recycle) atomic_fetch_sub_explicit(counts + river_bin(old), 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(counts + river_bin(float3(qp) * (1.0f / 1024.0f)), 1u, memory_order_relaxed);
+    // G2P already counted all survivors. Move only the recycled entries (unless histogram_all runs next).
+    if ((params.emit_mode & 2u) == 0u) {
+        if (recycle) atomic_fetch_sub_explicit(counts + river_bin(old), 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(counts + river_bin(float3(qp) * (1.0f / 1024.0f)), 1u, memory_order_relaxed);
+    }
 }
 
 kernel void recycle_fixup(device uint2* positions [[buffer(0)]],
@@ -76,7 +78,8 @@ kernel void recycle_fixup(device uint2* positions [[buffer(0)]],
                           uint wg_id [[threadgroup_position_in_grid]],
                           uint lid [[thread_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
-    if (wg_id >= recycle_bins[0] || params.max_recycle == 0u) return;
+    uint n_rb = min(recycle_bins[0], recycle_bins[3]);
+    if (wg_id >= n_rb || params.max_recycle == 0u) return;
     uint e = recycle_bins[4u + wg_id];
     uint4 ab = active_bins[e];
     uint2 range = uint2(ab.y, ab.z);

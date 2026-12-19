@@ -63,6 +63,7 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, u
     uint32_t safeCap = (uint32_t)std::min<uint64_t>(kHardMaxParticles, std::min(capBuf, capWs));
     maxParticles_ = std::max(kDefaultParticles, safeCap & ~3u);
     targetParticles_ = std::clamp(initialParticles, 50000u, maxParticles_) & ~3u;
+    initParticles_ = targetParticles_;
     capacity_ = targetParticles_;
     if (targetParticles_ != kDefaultParticles) {
         double scale = (double)targetParticles_ / (double)kDefaultParticles;
@@ -111,7 +112,7 @@ MLSMPMSimulator::MLSMPMSimulator(id<MTLDevice> device, id<MTLLibrary> library, u
     recycleBinsBuf_   = [device newBufferWithLength:(4 + maxActiveBins) * 4 options:MTLResourceStorageModeShared];
     {
         uint32_t initRB[4] = { 0u, 1u, 1u, activeBinsCap_ };
-        memcpy(recycleBinsBuf_.contents, initRB, sizeof(initRB));
+        if (recycleBinsBuf_) memcpy(recycleBinsBuf_.contents, initRB, sizeof(initRB));
     }
     groupPermBuf_     = [device newBufferWithLength:(size_t)capacity_ * 4 options:MTLResourceStorageModePrivate];
     b6IndirectBuf_    = [device newBufferWithLength:32 options:MTLResourceStorageModePrivate];
@@ -152,7 +153,7 @@ void MLSMPMSimulator::spawnDucks(uint32_t count, bool bounce) {
 }
 
 float MLSMPMSimulator::densityInvCbrt() const {
-    return (float)std::pow((double)targetParticles_ / (double)kDefaultParticles, -1.0 / 3.0);
+    return (float)std::pow((double)initParticles_ / (double)kDefaultParticles, -1.0 / 3.0);
 }
 
 float MLSMPMSimulator::recommendedRadius() const {
@@ -160,7 +161,7 @@ float MLSMPMSimulator::recommendedRadius() const {
 }
 
 float MLSMPMSimulator::thickScale() const {
-    return (float)std::pow((double)targetParticles_ / (double)kDefaultParticles, 1.0 / 6.0);
+    return (float)std::pow((double)initParticles_ / (double)kDefaultParticles, 1.0 / 6.0);
 }
 
 bool MLSMPMSimulator::ensureCapacity(uint32_t needed) {
@@ -181,12 +182,13 @@ uint32_t MLSMPMSimulator::addParticles(uint32_t delta) {
     uint32_t needed = targetParticles_ + add;
     if (!ensureCapacity(needed)) return 0u;
     targetParticles_ = needed;
-    recycleThreshold_ = (uint32_t)std::llround((double)targetParticles_ * 0.45);
     cannonPending_ += add;
     return add;
 }
 
 void MLSMPMSimulator::resetRiver() {
+    targetParticles_ = initParticles_;
+    pendingGrowCap_ = 0;
     duckSeed_ = 13;
     pendingDucks_ = 0;
     motherBounce_ = 0;
@@ -260,6 +262,9 @@ void MLSMPMSimulator::step(
             targetParticles_ = std::min(targetParticles_, capacity_);
             numParticles = std::min(numParticles, capacity_);
             oldCount = numParticles;
+            uint32_t room = targetParticles_ > oldCount ? targetParticles_ - oldCount : 0u;
+            cannonPending_ = std::min(cannonPending_, room);
+            if (cannonPending_ == 0u) cannonCarry_ = 0.0f;
         } else {
             if (oldCount > 0) {
                 [blit copyFromBuffer:posBufs_[bufIdx_] sourceOffset:0 toBuffer:newPos[bufIdx_] destinationOffset:0 size:(size_t)oldCount * 8];
@@ -352,8 +357,8 @@ void MLSMPMSimulator::step(
     params.new_ducks = pendingDucks_;
     params.duck_seed = duckSeed_;
     params.mother_bounce = motherBounce_;
-    params.particle_mass = (float)kDefaultParticles / (float)targetParticles_;
-    params.emit_mode = emitMode;
+    params.particle_mass = (float)kDefaultParticles / (float)initParticles_;
+    params.emit_mode = emitMode | ((runEmit && runHistAll) ? 2u : 0u);
     motherBounce_ = std::max(0.0f, motherBounce_ - deltaTime * 2.2f * ts);
     duckSeed_ += pendingDucks_;
     pendingDucks_ = 0;
@@ -364,11 +369,24 @@ void MLSMPMSimulator::step(
         size_t bytes = duckBufs_[0].length;
         if (duckSeed_ * sizeof(Duck) > bytes) {
             id<MTLBuffer> old = duckBufs_[duckIdx_];
-            while (bytes < duckSeed_ * sizeof(Duck)) bytes *= 2;
-            for (int i = 0; i < 2; ++i) {
-                duckBufs_[i] = [old.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            size_t nextBytes = bytes;
+            while (nextBytes < duckSeed_ * sizeof(Duck)) nextBytes *= 2;
+            id<MTLBuffer> nextDucks[2] = {
+                [old.device newBufferWithLength:nextBytes options:MTLResourceStorageModePrivate],
+                [old.device newBufferWithLength:nextBytes options:MTLResourceStorageModePrivate],
+            };
+            if (nextDucks[0] && nextDucks[1]) {
+                duckBufs_[0] = nextDucks[0];
+                duckBufs_[1] = nextDucks[1];
+                [blit copyFromBuffer:old sourceOffset:0 toBuffer:duckBufs_[duckIdx_] destinationOffset:0 size:old.length];
+            } else {
+                uint32_t capDucks = (uint32_t)(bytes / sizeof(Duck));
+                uint32_t prevSeed = duckSeed_ - params.new_ducks;
+                uint32_t allowed = prevSeed < capDucks ? std::min(params.new_ducks, capDucks - prevSeed) : 0u;
+                params.new_ducks = allowed;
+                duckSeed_ = prevSeed + allowed;
+                memcpy(spBuf.contents, &params, sizeof(params));
             }
-            [blit copyFromBuffer:old sourceOffset:0 toBuffer:duckBufs_[duckIdx_] destinationOffset:0 size:old.length];
         }
         if (needsFullClear_) {
             [blit fillBuffer:brickMassBuf_ range:NSMakeRange(0, brickMassBuf_.length) value:0];
@@ -377,8 +395,10 @@ void MLSMPMSimulator::step(
             [blit fillBuffer:b6CountsBuf_ range:NSMakeRange(0, b6CountsBuf_.length) value:0];
             DispatchIndirectArgs initInd = { 0u, 1u, 1u };
             id<MTLBuffer> initStage = [brickMassBuf_.device newBufferWithBytes:&initInd length:sizeof(initInd) options:MTLResourceStorageModeShared];
-            [blit copyFromBuffer:initStage sourceOffset:0 toBuffer:indirectBufs_[0] destinationOffset:0 size:sizeof(initInd)];
-            [blit copyFromBuffer:initStage sourceOffset:0 toBuffer:indirectBufs_[1] destinationOffset:0 size:sizeof(initInd)];
+            if (initStage) {
+                [blit copyFromBuffer:initStage sourceOffset:0 toBuffer:indirectBufs_[0] destinationOffset:0 size:sizeof(initInd)];
+                [blit copyFromBuffer:initStage sourceOffset:0 toBuffer:indirectBufs_[1] destinationOffset:0 size:sizeof(initInd)];
+            }
             for (int i = 0; i < 3; i++) {
                 [blit fillBuffer:visFlagBufs_[i] range:NSMakeRange(0, visFlagBufs_[i].length) value:0];
             }
@@ -442,7 +462,8 @@ void MLSMPMSimulator::step(
             uint32_t count = steady ? (oldCount + 1) / 2 :
                              params.max_recycle ? newCount : newCount - oldCount;
             [enc dispatchThreadgroups:MTLSizeMake((count + 127) / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (runHistAll) {
+        }
+        if (runHistAll) {
             [enc setComputePipelineState:histogramAllPSO_];
             [enc setBuffer:posBufs_[bufIdx_] offset:0 atIndex:0];
             [enc setBuffer:b6CountsBuf_ offset:0 atIndex:1];

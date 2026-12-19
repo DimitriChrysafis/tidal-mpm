@@ -371,14 +371,20 @@ void FluidRenderer::allocateTargets(uint32_t w, uint32_t h) {
     hiZOffFmin2_ = hiZOffMega_ + hiZMegaW_ * hiZMegaH_;
     size_t hiZWords = (size_t)hiZOffFmin2_ + (size_t)hiZFmin2W_ * (size_t)hiZFmin2H_;
     if (hiZWords > hiZCapWords_) {
-        hiZBuf_ = [device_ newBufferWithLength:hiZWords * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
-        hiZCapWords_ = hiZWords;
+        id<MTLBuffer> nextHiZ = [device_ newBufferWithLength:hiZWords * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        if (nextHiZ) {
+            hiZBuf_ = nextHiZ;
+            hiZCapWords_ = hiZWords;
+        }
     }
     hiZNeedsClear_ = true;
     size_t staticWords = (size_t)hiZFmin2W_ * (size_t)hiZFmin2H_;
     if (staticWords > staticCoverCapWords_) {
-        staticCoverBuf_ = [device_ newBufferWithLength:staticWords * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
-        staticCoverCapWords_ = staticWords;
+        id<MTLBuffer> nextStatic = [device_ newBufferWithLength:staticWords * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        if (nextStatic) {
+            staticCoverBuf_ = nextStatic;
+            staticCoverCapWords_ = staticWords;
+        }
     }
     staticColor_ = makeTex(MTLPixelFormatRG11B10Float, texW_, texH_, rtRead);
     staticDepth_ = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, rtRead);
@@ -496,6 +502,7 @@ void FluidRenderer::prepareCull(id<MTLBlitCommandEncoder> blit, uint32_t numPart
         }
         if (!drawArgsInit_) {
             [blit fillBuffer:drawArgsBuf_ range:NSMakeRange(0, sizeof(DrawIndirectArgs)) value:0];
+            [blit fillBuffer:thickDrawArgsBuf_ range:NSMakeRange(0, sizeof(DrawIndirectArgs)) value:0];
             drawArgsInit_ = true;
         }
         [blit fillBuffer:cullIndBuf_ range:NSMakeRange(0, cullIndBuf_.length) value:0];

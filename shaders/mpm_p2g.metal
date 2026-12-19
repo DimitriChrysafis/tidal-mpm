@@ -61,6 +61,7 @@ inline void claim_brick(
 ) {
     uint bi = block_index(int(bx), int(by), int(bz));
     int cur = atomic_load_explicit(&brick_mass->map[bi], memory_order_relaxed);
+    if (cur == 0 && atomic_load_explicit(&brick_mass->hdr[0], memory_order_relaxed) >= MAX_BRICKS) return;
     while (cur == 0) {
         int expected = 0;
         if (atomic_compare_exchange_weak_explicit(

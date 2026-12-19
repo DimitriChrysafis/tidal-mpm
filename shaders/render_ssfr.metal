@@ -55,6 +55,14 @@ vertex FluidDepthVsOut vs_fluid_depth(
     float3 view_pos = (u.view * float4(unpack_pos(raw), 1.0f)).xyz;
     float r = fluid_splat_radius(u);
     float zc = view_pos.z;
+    FluidDepthVsOut out;
+    if (!(zc < -0.5f)) {
+        out.clip_pos = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        out.psize    = 0.0f;
+        out.view_z   = -1e5f;
+        out.sc_foam  = half2(0.0h);
+        return out;
+    }
     float zf = min(zc + r, -0.55f);
     float inv_neg_zc = 1.0f / max(-zc, 0.55f);
     float rpx = r * u.proj[1][1] * inv_neg_zc * 0.5f / u.texel_size.y;
@@ -63,7 +71,6 @@ vertex FluidDepthVsOut vs_fluid_depth(
     float w_zf = -zf;
     float psize = clamp(2.0f * rpx + 0.5f, 1.0f, 511.0f);
 
-    FluidDepthVsOut out;
     out.clip_pos = float4(nx * w_zf, ny * w_zf, u.proj[2][2] * zf + u.proj[3][2], w_zf);
     out.psize    = psize;
     out.view_z   = zc;
@@ -546,7 +553,10 @@ inline half ggx_vis_hc_h(half ndv, half ndl, half a2) {
 inline half3 ggx_lobe_h(float3 n, float3 v, float3 l, half3 lc, float alpha, half inten) {
     float ndl = dot(n, l);
     if (ndl < 1e-3f) return half3(0.0h);
-    float3 h = normalize(v + l);
+    float3 hv = v + l;
+    float hlen2 = dot(hv, hv);
+    if (hlen2 < 1e-8f) return half3(0.0h);
+    float3 h = hv * rsqrt(hlen2);
     float ndh = max(dot(n, h), 0.0f);
     half vdh = half(max(dot(v, h), 0.0f));
     float a2 = alpha * alpha;
@@ -577,7 +587,7 @@ inline half dielectric_fresnel_h(half cosI, half ni, half nt, thread bool& is_ti
 
 inline half3 bloom_soft_threshold(half3 c) {
     half l = max(c.r, max(c.g, c.b));
-    if (l <= 1e-4h) return half3(0.0h);
+    if (!isfinite(l) || l <= 1e-4h) return half3(0.0h);
     if (l > 32.0h) return c * ((l - 1.575h) / l);
     const half thr = 1.35h;
     const half knee = 0.45h;
@@ -782,20 +792,13 @@ fragment half4 fs_ssfr_composite(
     float refr_geo_depth = max(0.0f, final_bg_d - d0);
     half opt_depth = half(min(refr_geo_depth, max(thick_est, 0.06f)));
 
-    half e1 = exp2(-opt_depth * 0.0016735262h);
-    half e2 = e1 * e1;
-    half e4 = e2 * e2;
-    half e8 = e4 * e4;
-    half e16 = e8 * e8;
-    half e20 = e16 * e4;
-    half e32 = e16 * e16;
-    half e64 = e32 * e32;
-    half e75 = e64 * e8 * e2 * e1;
-    half3 trans = half3(e75, e20, e8);
+    half3 trans = half3(exp2(-opt_depth * 0.1255145h),
+                        exp2(-opt_depth * 0.0334705h),
+                        exp2(-opt_depth * 0.0133882h));
     half ndl_sun = saturate(half(dot(n_world, sun_dir)));
     half ndl_fill = saturate(half(dot(n_world, fill_dir)));
     half3 scatter_col = half3(0.03h, 0.34h, 0.48h) * (0.48h + 0.52h * ndl_sun + 0.20h * ndl_fill) * light_int;
-    half thin = (e75 * e75 * e4 * e1) * (1.0h - exp2(-opt_depth * 1.6590993h));
+    half thin = exp2(-opt_depth * 0.2593966h) * (1.0h - exp2(-opt_depth * 1.6590993h));
     half bl = saturate(half(dot(-v_world, sun_dir)) * 0.5h + 0.5h);
     half back = bl * bl * (0.5877735h + bl * (0.8236904h + bl * (-0.6241839h + bl * 0.2130976h)));
     half crest = min(1.3h, curvature * 2.2h + speed_smooth * 0.42h);

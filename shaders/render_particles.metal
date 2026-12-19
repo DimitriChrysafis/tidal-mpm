@@ -878,6 +878,13 @@ vertex SphereVsOut vs_sphere(
     float3 view_pos = (u.view * float4(unpack_pos(raw), 1.0f)).xyz;
     float r = u.half_size;
     float zc = view_pos.z;
+    SphereVsOut out;
+    if (!(zc < -0.5f)) {
+        out.clip_pos = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        out.psize    = 0.0f;
+        out.sc_spd   = half2(0.0h);
+        return out;
+    }
     float zf = min(zc + r, -0.501f);
     float inv_neg_zc = 1.0f / max(-zc, 0.501f);
     float rpx = r * u.proj[1][1] * inv_neg_zc * 0.5f / u.texel_size.y;
@@ -886,7 +893,6 @@ vertex SphereVsOut vs_sphere(
     float w_zf = -zf;
     float psize = clamp(2.0f * rpx + 0.5f, 1.0f, 511.0f);
 
-    SphereVsOut out;
     out.clip_pos = float4(nx * w_zf, ny * w_zf, u.proj[2][2] * zf + u.proj[3][2], w_zf);
     out.psize    = psize;
     out.sc_spd   = half2(half(min(psize / max(rpx, 1e-4f), 65000.0f)), half(unpack_speed(raw)));
@@ -921,7 +927,9 @@ fragment float4 fs_sphere(
     float3 v_view = normalize(float3(-ndc.x / u.proj[0][0], -ndc.y / u.proj[1][1], 1.0f));
     half3 v_world = half3((u.inv_view * float4(v_view, 0.0f)).xyz);
     half3 sun_dir = half3(env_sun_dir(u.light_params));
-    half3 h_sun = normalize(sun_dir + v_world);
+    half3 hv_sun = sun_dir + v_world;
+    half hlen2 = dot(hv_sun, hv_sun);
+    half3 h_sun = hlen2 > 1e-4h ? (hv_sun * rsqrt(hlen2)) : half3(0.0h, 1.0h, 0.0h);
 
     half3 n_view = half3(uv.x, uv.y, nz);
     half3 n_world = half3(u.inv_view[0].xyz) * n_view.x

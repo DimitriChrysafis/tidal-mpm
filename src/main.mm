@@ -51,6 +51,7 @@ static bool saveBGRA8TexturePNG(id<MTLDevice> device, id<MTLCommandQueue> queue,
     uint32_t h = (uint32_t)tex.height;
     size_t bpr = (size_t)w * 4;
     id<MTLBuffer> readBuf = [device newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
+    if (!readBuf) return false;
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -179,8 +180,9 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library,
             fprintf(stderr, "Cannot write %s\n", file.c_str());
             return false;
         }
+        double fps = total > 0.0 ? (1000.0 * samples / total) : 0.0;
         printf("TIDAL_MPM %s slope=%.1f particles=%u gpu=%.2fms (%.1f FPS)\n",
-               name, sim.river.slope, sim.numParticles, total / samples, 1000 * samples / total);
+               name, sim.river.slope, sim.numParticles, total / samples, fps);
         return true;
     };
 
@@ -314,7 +316,6 @@ static constexpr float kAutoLevels[5] = { 1.0f, 0.85f, 0.75f, 0.625f, 0.50f };
     bool _fluidMode;
     bool _autoScaleEnabled;
     bool _paused;
-    bool _radiusTouched;
     float _particleRadius;
     bool _keys[256];
 
@@ -363,7 +364,6 @@ static constexpr float kAutoLevels[5] = { 1.0f, 0.85f, 0.75f, 0.625f, 0.50f };
     _fluidMode = true;
     _autoScaleEnabled = true;
     _paused = false;
-    _radiusTouched = false;
     _particleRadius = 0.78f;
     _autoLevel = 0;
     _lastGpuMs.store(-1.0, std::memory_order_relaxed);
@@ -558,6 +558,11 @@ static constexpr float kAutoLevels[5] = { 1.0f, 0.85f, 0.75f, 0.625f, 0.50f };
     addBtn(@"Reset (R)", 18 + (pw - 30) * 0.5, (pw - 30) * 0.5, @selector(onResetRiver:));
 
     [_mtkView addSubview:panel];
+    [self updateAddButtonTitle];
+}
+
+- (void)applicationWillResignActive:(NSNotification*)notification {
+    memset(_keys, 0, sizeof(_keys));
 }
 
 - (void)resetAutoGovernor {
@@ -595,10 +600,6 @@ static constexpr float kAutoLevels[5] = { 1.0f, 0.85f, 0.75f, 0.625f, 0.50f };
 
 - (void)onAddParticles:(id)sender {
     if (_sim->addParticles(1000000u) > 0) {
-        if (!_radiusTouched) {
-            _particleRadius = _sim->recommendedRadius();
-            _radiusSlider.floatValue = _particleRadius;
-        }
         if (_paused) {
             _paused = false;
             _pauseBtn.title = @"Pause (P)";
@@ -632,6 +633,10 @@ static constexpr float kAutoLevels[5] = { 1.0f, 0.85f, 0.75f, 0.625f, 0.50f };
 - (void)onResetRiver:(id)sender {
     releasePlank(_sim->river);
     _sim->resetRiver();
+    if (_paused) {
+        _paused = false;
+        _pauseBtn.title = @"Pause (P)";
+    }
     [self resetAutoGovernor];
     [self updateAddButtonTitle];
     [_window makeFirstResponder:_mtkView];
@@ -648,7 +653,6 @@ static constexpr float kAutoLevels[5] = { 1.0f, 0.85f, 0.75f, 0.625f, 0.50f };
 - (void)onSliderChanged:(id)sender {
     setRiverSlope(_sim->river, std::round(_slopeSlider.floatValue * 2) * 0.5f);
     _sim->timeScale = std::round(_slowSlider.floatValue * 20) * 0.05f;
-    if (sender == _radiusSlider) _radiusTouched = true;
     _particleRadius = _radiusSlider.floatValue;
     [_window makeFirstResponder:_mtkView];
 }
@@ -825,9 +829,17 @@ int main(int argc, const char* argv[]) {
         uint32_t benchParticles = MLSMPMSimulator::kDefaultParticles;
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
-            if (arg == "--bench-dir" && i + 1 < argc) {
+            if (arg == "--bench-dir") {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Missing value for --bench-dir\n");
+                    return 1;
+                }
                 benchDir = argv[++i];
-            } else if (arg == "--bench-particles" && i + 1 < argc) {
+            } else if (arg == "--bench-particles") {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Missing value for --bench-particles\n");
+                    return 1;
+                }
                 const char* s = argv[++i];
                 if (!s || !*s) {
                     fprintf(stderr, "Invalid --bench-particles value: empty\n");

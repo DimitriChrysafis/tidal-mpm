@@ -189,7 +189,9 @@ inline DuckPixel eval_duck(DuckVertex in, constant RenderUniforms& u,
     float3 q = ro + rd * t;
     uint part = duck_part(q);
     float3 n = part == 2u ? normalize(q - float3(copysign(0.26f, q.x), 0.84, 0.84)) : duck_normal(q);
-    float nh = saturate(dot(n, normalize(in.light - rd)));
+    float3 hv = in.light - rd;
+    float hlen2 = dot(hv, hv);
+    float nh = hlen2 > 1e-8f ? saturate(dot(n, hv * rsqrt(hlen2))) : 0.0f;
     float h2 = nh * nh, h4 = h2 * h2, h8 = h4 * h4, h16 = h8 * h8, h32 = h16 * h16;
     float3 albedo = in.color;
     float spec;
@@ -212,6 +214,7 @@ inline DuckPixel eval_duck(DuckVertex in, constant RenderUniforms& u,
     float fresnel = om * om * om * sqrt(om);
     float3 color = mix(lit, env, 0.08f + 0.24f * fresnel) + spec;
     float z = dot(in.depth_plane, float4(q, 1));
+    if (z >= -0.5f) discard_fragment();
     return {float4(pow(max(color, 0.0f), float3(2.2f)), 1), -u.proj[2][2] - u.proj[3][2] / z};
 }
 
