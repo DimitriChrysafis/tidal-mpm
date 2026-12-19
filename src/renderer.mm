@@ -40,31 +40,33 @@ static simd_float4x4 makeCubeView(simd_float3 eye, simd_float3 dir, simd_float3 
 }
 
 FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPixelFormat colorFormat,
-                             const EnvironmentAssets& env)
+                             const EnvironmentAssets& env, uint32_t initialCapacity)
     : device_(device), colorFormat_(colorFormat), env_(env) {
     for (uint32_t i = 0; i < kMaxInFlight; i++) {
         uniformBufs_[i]    = [device newBufferWithLength:sizeof(RenderUniforms) options:MTLResourceStorageModeShared];
         cullParamsBufs_[i] = [device newBufferWithLength:sizeof(CullParams) options:MTLResourceStorageModeShared];
     }
 
-    coverBuf_   = [device newBufferWithLength:1024 * 1024 * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
-    coarseBuf_  = [device newBufferWithLength:256 * 256 * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
-    visibleBuf_ = [device newBufferWithLength:(size_t)MAX_PARTICLES * sizeof(VisibleInstance) options:MTLResourceStorageModePrivate];
-    drawArgsBuf_ = [device newBufferWithLength:sizeof(DrawIndirectArgs) options:MTLResourceStorageModeShared];
-
-    // Point-sprite indirect draw: { vertexCount = visibleCount, instanceCount = 1, 0, 0 }
-    DrawIndirectArgs initDraw = { 0u, 1u, 0u, 0u };
-    memcpy(drawArgsBuf_.contents, &initDraw, sizeof(initDraw));
+    hiZBuf_         = nil;
+    staticCoverBuf_ = nil;
+    visibleCap_ = std::max(1u, initialCapacity);
+    visibleBuf_     = [device newBufferWithLength:(size_t)visibleCap_ * sizeof(VisibleInstance) options:MTLResourceStorageModePrivate];
+    drawArgsBuf_    = [device newBufferWithLength:sizeof(DrawIndirectArgs) options:MTLResourceStorageModePrivate];
+    thickDrawArgsBuf_ = [device newBufferWithLength:sizeof(DrawIndirectArgs) options:MTLResourceStorageModePrivate];
+    cullIndBuf_     = [device newBufferWithLength:32 options:MTLResourceStorageModePrivate];
+    prevDuckArgs_   = [device newBufferWithLength:sizeof(DrawIndirectArgs) options:MTLResourceStorageModePrivate];
 
     // Compute PSOs
     markPSO_            = makeComputePSO(device, library, @"mark_spheres");
+    bakeStaticCoverPSO_ = makeComputePSO(device, library, @"bake_static_cover");
     buildCoarsePSO_     = makeComputePSO(device, library, @"build_coarse");
+    cullBinsPSO_        = makeComputePSO(device, library, @"cull_bins");
+    finalizeSurvArgsPSO_ = makeComputePSO(device, library, @"finalize_surv_args");
     preparePSO_         = makeComputePSO(device, library, @"prepare_spheres");
+    finalizeThickArgsPSO_ = makeComputePSO(device, library, @"finalize_thick_args");
     smoothH2PSO_        = makeComputePSO(device, library, @"ssfr_smooth_h2");
     smoothV2PSO_        = makeComputePSO(device, library, @"ssfr_smooth_v2");
     smoothFineFusedPSO_ = makeComputePSO(device, library, @"ssfr_smooth_fine_fused");
-    thickBlurHPSO_      = makeComputePSO(device, library, @"ssfr_thick_blur_h");
-    thickBlurVPSO_      = makeComputePSO(device, library, @"ssfr_thick_blur_v");
     bloomDown0PSO_      = makeComputePSO(device, library, @"cs_bloom_down0");
     bloomDownPSO_       = makeComputePSO(device, library, @"cs_bloom_down");
     bloomUpPSO_         = makeComputePSO(device, library, @"cs_bloom_up");
@@ -79,12 +81,16 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
     dsd.depthWriteEnabled = YES;
     depthLessWrite_ = [device newDepthStencilStateWithDescriptor:dsd];
 
+    dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
+    dsd.depthWriteEnabled = NO;
+    depthLessEqualNoWrite_ = [device newDepthStencilStateWithDescriptor:dsd];
+
     dsd.depthCompareFunction = MTLCompareFunctionAlways;
     dsd.depthWriteEnabled = NO;
     depthDisabled_ = [device newDepthStencilStateWithDescriptor:dsd];
 
     NSError* err = nil;
-    const MTLPixelFormat hdrFmt = MTLPixelFormatRGBA16Float;
+    const MTLPixelFormat hdrFmt = MTLPixelFormatRG11B10Float;
 
     // 1. HDRI backdrop (Linear HDR)
     {
@@ -98,6 +104,43 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         rpd.fragmentFunction = [library newFunctionWithName:@"fs_copy_scene"];
         copyScenePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
         if (err) fprintf(stderr, "copyScenePSO error: %s\n", err.localizedDescription.UTF8String);
+    }
+
+    {
+        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
+        rpd.colorAttachments[0].pixelFormat = hdrFmt;
+        rpd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+        rpd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Uint;
+        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+
+        rpd.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_copy_scene_mrt"];
+        copySceneBgPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "copySceneBgPSO error: %s\n", err.localizedDescription.UTF8String);
+
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck_restore"];
+        duckRestoreBgPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "duckRestoreBgPSO error: %s\n", err.localizedDescription.UTF8String);
+
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_duck_mrt"];
+        duckBgPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "duckBgPSO error: %s\n", err.localizedDescription.UTF8String);
+
+        rpd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        rpd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_ssfr_fullscreen"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_seed_depth_tbdr"];
+        seedDepthTbdrPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "seedDepthTbdrPSO error: %s\n", err.localizedDescription.UTF8String);
+
+        rpd.colorAttachments[2].writeMask = MTLColorWriteMaskAll;
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_fluid_depth"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_fluid_depth_mrt"];
+        rpd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
+        fluidDepthMergedPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "fluidDepthMergedPSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
     {
@@ -126,19 +169,20 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         if (err) fprintf(stderr, "spherePSO error: %s\n", err.localizedDescription.UTF8String);
     }
 
-    // 4. SSFR fluid depth + kinematic foam splat (Point sprites + conservative depth(greater))
+    // 4. SSFR half-res additive thickness splat (r16float)
     {
         MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_fluid_depth"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_fluid_depth"];
-        rpd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
-        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Float;
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_ssfr_fullscreen"];
+        rpd.fragmentFunction = [library newFunctionWithName:@"fs_downsample_bg_depth_r32"];
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
+        rpd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
         rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        fluidDepthPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "fluidDepthPSO error: %s\n", err.localizedDescription.UTF8String);
+        thickDepthDownsamplePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "thickDepthDownsamplePSO error: %s\n", err.localizedDescription.UTF8String);
+        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck_restore"];
+        duckThickRestorePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (err) fprintf(stderr, "duckThickRestorePSO error: %s\n", err.localizedDescription.UTF8String);
     }
-
-    // 5. SSFR half-res additive thickness splat (Point sprites)
     {
         MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
         rpd.vertexFunction = [library newFunctionWithName:@"vs_fluid_thick"];
@@ -152,6 +196,7 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
         rpd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
         rpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
         rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
         fluidThickPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
         if (err) fprintf(stderr, "fluidThickPSO error: %s\n", err.localizedDescription.UTF8String);
     }
@@ -236,7 +281,7 @@ void FluidRenderer::bakeEnvCubemap(id<MTLLibrary> library) {
         u.view            = view;
         u.inv_view        = simd_inverse(view);
         u.light_params    = simd_make_float4(1.0f, 0.35f, 1.0f, 0.0f);
-        u.render_flags    = simd_make_float4(1.0f, 0.0f, 1.0f, 0.0f); // z=1 -> bake mode
+        u.render_flags    = simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f); // z=1 -> bake mode
         memcpy((uint8_t*)tmpU.contents + f * sizeof(RenderUniforms), &u, sizeof(RenderUniforms));
 
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -261,6 +306,23 @@ void FluidRenderer::bakeEnvCubemap(id<MTLLibrary> library) {
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit generateMipmapsForTexture:alpsEnvCube_];
     [blit endEncoding];
+
+    MTLTextureDescriptor* fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:512
+                                                                                 height:512
+                                                                              mipmapped:NO];
+    fd.storageMode = MTLStorageModePrivate;
+    fd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    foamLut_ = [device_ newTextureWithDescriptor:fd];
+    id<MTLComputePipelineState> foamPSO = makeComputePSO(device_, library, @"bake_foam_lut");
+    if (foamPSO) {
+        id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+        [cenc setComputePipelineState:foamPSO];
+        [cenc setTexture:foamLut_ atIndex:0];
+        [cenc dispatchThreadgroups:MTLSizeMake(32, 32, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [cenc endEncoding];
+    }
+
     [cb commit];
     [cb waitUntilCompleted];
 }
@@ -290,21 +352,98 @@ void FluidRenderer::allocateTargets(uint32_t w, uint32_t h) {
     const MTLTextureUsage rwTex    = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 
     cachedView_ = {};
-    staticColor_ = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
+    staticCoverReady_ = false;
+    bgCacheValid_ = false;
+    thickCacheValid_ = false;
+    hiZPadW_ = (texW_ + 63u) & ~63u;
+    hiZPadH_ = (texH_ + 63u) & ~63u;
+    hiZFmin2W_ = hiZPadW_ >> 1u;
+    hiZFmin2H_ = hiZPadH_ >> 1u;
+    hiZCoarseW_ = hiZPadW_ >> 2u;
+    hiZCoarseH_ = hiZPadH_ >> 2u;
+    hiZSuperW_ = hiZPadW_ >> 4u;
+    hiZSuperH_ = hiZPadH_ >> 4u;
+    hiZMegaW_ = hiZPadW_ >> 6u;
+    hiZMegaH_ = hiZPadH_ >> 6u;
+    hiZOffCoarse_ = hiZPadW_ * hiZPadH_;
+    hiZOffSuper_ = hiZOffCoarse_ + hiZCoarseW_ * hiZCoarseH_;
+    hiZOffMega_ = hiZOffSuper_ + hiZSuperW_ * hiZSuperH_;
+    hiZOffFmin2_ = hiZOffMega_ + hiZMegaW_ * hiZMegaH_;
+    size_t hiZWords = (size_t)hiZOffFmin2_ + (size_t)hiZFmin2W_ * (size_t)hiZFmin2H_;
+    if (hiZWords > hiZCapWords_) {
+        hiZBuf_ = [device_ newBufferWithLength:hiZWords * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        hiZCapWords_ = hiZWords;
+    }
+    hiZNeedsClear_ = true;
+    size_t staticWords = (size_t)hiZFmin2W_ * (size_t)hiZFmin2H_;
+    if (staticWords > staticCoverCapWords_) {
+        staticCoverBuf_ = [device_ newBufferWithLength:staticWords * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        staticCoverCapWords_ = staticWords;
+    }
+    staticColor_ = makeTex(MTLPixelFormatRG11B10Float, texW_, texH_, rtRead);
     staticDepth_ = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, rtRead);
-    bgColorTex_   = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
-    hdrColorTex_  = makeTex(MTLPixelFormatRGBA16Float, texW_, texH_, rtRead);
-    bgDepthTex_   = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, rtRead);
-    fluidDepthA_  = makeTex(MTLPixelFormatRG32Float, texW_, texH_, rtRead | MTLTextureUsageShaderWrite);
-    fluidDepthB_  = makeTex(MTLPixelFormatRG32Float, texW_, texH_, rwTex);
+    bgColorTex_   = makeTex(MTLPixelFormatRG11B10Float, texW_, texH_, rtRead);
+    hdrColorTex_  = makeTex(MTLPixelFormatRG11B10Float, texW_, texH_, rtRead);
+    bgDepthR32_   = makeTex(MTLPixelFormatR32Float, texW_, texH_, rtRead);
+    fluidDepthA_  = makeTex(MTLPixelFormatR32Uint, texW_, texH_, rtRead | MTLTextureUsageShaderWrite);
+    fluidDepthB_  = makeTex(MTLPixelFormatR32Uint, texW_, texH_, rwTex);
     fluidZTex_    = makeTex(MTLPixelFormatDepth32Float, texW_, texH_, MTLTextureUsageRenderTarget, MTLStorageModeMemoryless);
-    thickTex_     = makeTex(MTLPixelFormatR16Float, hw, hh, rtRead | MTLTextureUsageShaderWrite);
-    thickTexB_    = makeTex(MTLPixelFormatR16Float, hw, hh, rwTex);
-    bloomDown_[0] = makeTex(MTLPixelFormatRGBA16Float, hw, hh, rwTex);
-    bloomDown_[1] = makeTex(MTLPixelFormatRGBA16Float, qw, qh, rwTex);
-    bloomDown_[2] = makeTex(MTLPixelFormatRGBA16Float, ew, eh, rwTex);
-    bloomUp_[1]   = makeTex(MTLPixelFormatRGBA16Float, qw, qh, rwTex);
-    bloomUp_[0]   = makeTex(MTLPixelFormatRGBA16Float, hw, hh, rwTex);
+    thickBgDepthTex_ = makeTex(MTLPixelFormatDepth32Float, hw, hh, MTLTextureUsageRenderTarget);
+    thickTex_     = makeTex(MTLPixelFormatR16Float, hw, hh, rtRead);
+    bloomDown_[0] = makeTex(MTLPixelFormatRG11B10Float, hw, hh, rwTex);
+    bloomDown_[1] = makeTex(MTLPixelFormatRG11B10Float, qw, qh, rwTex);
+    bloomDown_[2] = makeTex(MTLPixelFormatRG11B10Float, ew, eh, rwTex);
+    bloomUp_[1]   = makeTex(MTLPixelFormatRG11B10Float, qw, qh, rwTex);
+    bloomUp_[0]   = makeTex(MTLPixelFormatRG11B10Float, hw, hh, rwTex);
+
+    staticPassDesc_ = [MTLRenderPassDescriptor renderPassDescriptor];
+    staticPassDesc_.colorAttachments[0].texture = staticColor_;
+    staticPassDesc_.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    staticPassDesc_.colorAttachments[0].storeAction = MTLStoreActionStore;
+    staticPassDesc_.depthAttachment.texture = staticDepth_;
+    staticPassDesc_.depthAttachment.loadAction = MTLLoadActionDontCare;
+    staticPassDesc_.depthAttachment.storeAction = MTLStoreActionStore;
+
+    singleHdrPassDesc_ = [MTLRenderPassDescriptor renderPassDescriptor];
+    singleHdrPassDesc_.colorAttachments[0].texture = hdrColorTex_;
+    singleHdrPassDesc_.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    singleHdrPassDesc_.colorAttachments[0].storeAction = MTLStoreActionStore;
+    singleHdrPassDesc_.depthAttachment.texture = fluidZTex_;
+    singleHdrPassDesc_.depthAttachment.loadAction = MTLLoadActionDontCare;
+    singleHdrPassDesc_.depthAttachment.storeAction = MTLStoreActionDontCare;
+
+    bgPassDesc_ = [MTLRenderPassDescriptor renderPassDescriptor];
+    bgPassDesc_.colorAttachments[0].texture = bgColorTex_;
+    bgPassDesc_.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    bgPassDesc_.colorAttachments[0].storeAction = MTLStoreActionStore;
+    bgPassDesc_.colorAttachments[1].texture = bgDepthR32_;
+    bgPassDesc_.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    bgPassDesc_.colorAttachments[1].storeAction = MTLStoreActionStore;
+    bgPassDesc_.colorAttachments[2].texture = fluidDepthA_;
+    bgPassDesc_.colorAttachments[2].loadAction = MTLLoadActionClear;
+    bgPassDesc_.colorAttachments[2].storeAction = MTLStoreActionStore;
+    bgPassDesc_.colorAttachments[2].clearColor = MTLClearColorMake(double(0xFFFFFFFFu), 0.0, 0.0, 0.0);
+    bgPassDesc_.depthAttachment.texture = fluidZTex_;
+    bgPassDesc_.depthAttachment.loadAction = MTLLoadActionDontCare;
+    bgPassDesc_.depthAttachment.storeAction = MTLStoreActionDontCare;
+
+    fluidThickPassDesc_ = [MTLRenderPassDescriptor renderPassDescriptor];
+    fluidThickPassDesc_.colorAttachments[0].texture = thickTex_;
+    fluidThickPassDesc_.colorAttachments[0].loadAction = MTLLoadActionClear;
+    fluidThickPassDesc_.colorAttachments[0].storeAction = MTLStoreActionStore;
+    fluidThickPassDesc_.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    fluidThickPassDesc_.depthAttachment.texture = thickBgDepthTex_;
+    fluidThickPassDesc_.depthAttachment.loadAction = MTLLoadActionDontCare;
+    fluidThickPassDesc_.depthAttachment.storeAction = MTLStoreActionStore;
+
+    ssfrCompPassDesc_ = [MTLRenderPassDescriptor renderPassDescriptor];
+    ssfrCompPassDesc_.colorAttachments[0].texture = hdrColorTex_;
+    ssfrCompPassDesc_.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    ssfrCompPassDesc_.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    tonemapPassDesc_ = [MTLRenderPassDescriptor renderPassDescriptor];
+    tonemapPassDesc_.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    tonemapPassDesc_.colorAttachments[0].storeAction = MTLStoreActionStore;
 }
 
 void FluidRenderer::resize(uint32_t width, uint32_t height) {
@@ -314,64 +453,161 @@ void FluidRenderer::resize(uint32_t width, uint32_t height) {
     }
 }
 
+void FluidRenderer::ensureCapacity(uint32_t needed) {
+    if (needed <= visibleCap_) return;
+    id<MTLBuffer> nextBuf = [device_ newBufferWithLength:(size_t)needed * sizeof(VisibleInstance) options:MTLResourceStorageModePrivate];
+    if (!nextBuf) {
+        fprintf(stderr, "Failed to grow visible instance buffer to %u\n", needed);
+        return;
+    }
+    visibleBuf_ = nextBuf;
+    visibleCap_ = needed;
+}
+
+void FluidRenderer::setRenderScale(float scale) {
+    renderScale_ = std::clamp(scale, 0.50f, 1.0f);
+}
+
+void FluidRenderer::scaledExtent(uint32_t dw, uint32_t dh, float scale, uint32_t& outW, uint32_t& outH) {
+    float s = std::clamp(scale, 0.50f, 1.0f);
+    outW = std::max(2u, ((uint32_t)std::lround((float)dw * s)) & ~1u);
+    outH = std::max(2u, ((uint32_t)std::lround((float)dh * s)) & ~1u);
+}
+
 void FluidRenderer::updateUniforms(const RenderUniforms& u, uint32_t frameSlot) {
     memcpy(uniformBufs_[frameSlot % kMaxInFlight].contents, &u, sizeof(RenderUniforms));
 }
 
 void FluidRenderer::prepareCull(id<MTLBlitCommandEncoder> blit, uint32_t numParticles, uint32_t frameSlot,
-                                uint32_t frameIndex, bool markAll) {
-    CullParams cp = { numParticles, frameIndex, markAll ? 1u : 0u, 0u };
-    memcpy(cullParamsBufs_[frameSlot % kMaxInFlight].contents, &cp, sizeof(cp));
-    if (numParticles > 0) {
-        [blit fillBuffer:coverBuf_ range:NSMakeRange(0, coverBuf_.length) value:0];
-        // Zero vertexCount (bytes 0..4) for point-sprite DrawIndirectArgs {vertexCount, 1, 0, 0}
-        [blit fillBuffer:drawArgsBuf_ range:NSMakeRange(0, 4) value:0];
+                                uint32_t frameIndex, bool markAll, const RiverScene& river) {
+    uint32_t slot = frameSlot % kMaxInFlight;
+    const auto& u = *static_cast<const RenderUniforms*>(uniformBufs_[slot].contents);
+    bool useStatic = staticCoverReady_
+        && memcmp(&staticCoverView_, &u.view, sizeof(u.view)) == 0
+        && memcmp(&staticCoverProj_, &u.proj, sizeof(u.proj)) == 0
+        && memcmp(&staticCoverRiver_, &river, sizeof(river)) == 0;
+    if (numParticles > 0 && hiZBuf_ && texW_ > 0 && texH_ > 0) {
+        if (hiZNeedsClear_ || hiZGen_ >= 255u) {
+            hiZGen_ = 1u;
+            hiZNeedsClear_ = false;
+            [blit fillBuffer:hiZBuf_ range:NSMakeRange(0, hiZBuf_.length) value:0];
+        } else {
+            hiZGen_++;
+        }
+        if (!drawArgsInit_) {
+            [blit fillBuffer:drawArgsBuf_ range:NSMakeRange(0, sizeof(DrawIndirectArgs)) value:0];
+            drawArgsInit_ = true;
+        }
+        [blit fillBuffer:cullIndBuf_ range:NSMakeRange(0, cullIndBuf_.length) value:0];
     }
+    CullParams cp = {
+        numParticles,
+        frameIndex,
+        (markAll ? 1u : 0u) | (useStatic ? 2u : 0u),
+        hiZGen_ << 24u,
+        texW_,
+        texH_,
+        hiZPadW_,
+        hiZPadH_,
+        hiZCoarseW_,
+        hiZCoarseH_,
+        hiZSuperW_,
+        hiZSuperH_,
+        hiZMegaW_,
+        hiZMegaH_,
+        hiZFmin2W_,
+        hiZFmin2H_,
+        hiZOffCoarse_,
+        hiZOffSuper_,
+        hiZOffMega_,
+        hiZOffFmin2_,
+        maxSubchunks_,
+        visibleCap_
+    };
+    memcpy(cullParamsBufs_[slot].contents, &cp, sizeof(cp));
 }
 
-void FluidRenderer::encodeCull(id<MTLCommandBuffer> cmdBuf, id<MTLBuffer> posBuf, id<MTLBuffer> visFlagBuf,
-                               uint32_t numParticles, uint32_t frameSlot) {
-    if (numParticles == 0) return;
+void FluidRenderer::appendCull(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> posBuf, id<MTLBuffer> visReadBuf,
+                               id<MTLBuffer> visWriteBuf, id<MTLBuffer> activeBinsBuf, id<MTLBuffer> binBoundsBuf,
+                               id<MTLBuffer> b6IndBuf, uint32_t activeBinsCap, uint32_t numParticles, uint32_t frameSlot) {
+    if (numParticles == 0 || !hiZBuf_ || hiZMegaW_ == 0 || hiZMegaH_ == 0) return;
+    uint32_t needSub = ((numParticles + 255u) >> 8u) + activeBinsCap + 1024u;
+    if (needSub > maxSubchunks_) {
+        id<MTLBuffer> nextSurv = [device_ newBufferWithLength:(size_t)needSub * 8u options:MTLResourceStorageModePrivate];
+        if (!nextSurv) return;
+        survivingBuf_ = nextSurv;
+        maxSubchunks_ = needSub;
+    }
     id<MTLBuffer> uBuf = uniformBufs_[frameSlot % kMaxInFlight];
     id<MTLBuffer> cBuf = cullParamsBufs_[frameSlot % kMaxInFlight];
+    static_cast<CullParams*>(cBuf.contents)->max_subchunks = maxSubchunks_;
+    static_cast<CullParams*>(cBuf.contents)->visible_cap = visibleCap_;
 
-    id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-
-    // 1. Mark Hi-Z occlusion cover (temporal visible-set pruned!)
     [enc setComputePipelineState:markPSO_];
     [enc setBuffer:posBuf offset:0 atIndex:0];
     [enc setBuffer:uBuf offset:0 atIndex:1];
     [enc setBuffer:cBuf offset:0 atIndex:2];
-    [enc setBuffer:coverBuf_ offset:0 atIndex:3];
-    [enc setBuffer:visFlagBuf offset:0 atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake((numParticles + 127u) / 128u, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc setBuffer:hiZBuf_ offset:0 atIndex:3];
+    [enc setBuffer:visReadBuf offset:0 atIndex:7];
+    [enc setBuffer:staticCoverBuf_ offset:0 atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake((numParticles + 63u) / 64u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-    // 2. Build 256x256 coarse pyramid
     [enc setComputePipelineState:buildCoarsePSO_];
-    [enc setBuffer:coverBuf_ offset:0 atIndex:3];
-    [enc setBuffer:coarseBuf_ offset:0 atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1)
+    [enc setBuffer:cBuf offset:0 atIndex:2];
+    [enc setBuffer:hiZBuf_ offset:0 atIndex:3];
+    [enc setBuffer:staticCoverBuf_ offset:0 atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(hiZMegaW_, hiZMegaH_, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    // 3. Prepare & SIMD-compact visible instances + refresh vis_flag
+    [enc setComputePipelineState:cullBinsPSO_];
+    [enc setBuffer:activeBinsBuf offset:0 atIndex:0];
+    [enc setBuffer:binBoundsBuf offset:0 atIndex:1];
+    [enc setBuffer:uBuf offset:0 atIndex:2];
+    [enc setBuffer:cBuf offset:0 atIndex:3];
+    [enc setBuffer:hiZBuf_ offset:0 atIndex:4];
+    [enc setBuffer:survivingBuf_ offset:0 atIndex:5];
+    [enc setBuffer:cullIndBuf_ offset:0 atIndex:7];
+    [enc dispatchThreadgroupsWithIndirectBuffer:b6IndBuf indirectBufferOffset:0
+                          threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+    [enc setComputePipelineState:finalizeSurvArgsPSO_];
+    [enc setBuffer:cBuf offset:0 atIndex:2];
+    [enc setBuffer:drawArgsBuf_ offset:0 atIndex:5];
+    [enc setBuffer:cullIndBuf_ offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
     [enc setComputePipelineState:preparePSO_];
     [enc setBuffer:posBuf offset:0 atIndex:0];
     [enc setBuffer:uBuf offset:0 atIndex:1];
     [enc setBuffer:cBuf offset:0 atIndex:2];
-    [enc setBuffer:coverBuf_ offset:0 atIndex:3];
+    [enc setBuffer:hiZBuf_ offset:0 atIndex:3];
     [enc setBuffer:visibleBuf_ offset:0 atIndex:4];
     [enc setBuffer:drawArgsBuf_ offset:0 atIndex:5];
-    [enc setBuffer:coarseBuf_ offset:0 atIndex:6];
-    [enc setBuffer:visFlagBuf offset:0 atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake((numParticles + 127u) / 128u, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc setBuffer:visWriteBuf offset:0 atIndex:7];
+    [enc setBuffer:survivingBuf_ offset:0 atIndex:8];
+    [enc dispatchThreadgroupsWithIndirectBuffer:cullIndBuf_ indirectBufferOffset:0
+                          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+    [enc setComputePipelineState:finalizeThickArgsPSO_];
+    [enc setBuffer:drawArgsBuf_ offset:0 atIndex:0];
+    [enc setBuffer:thickDrawArgsBuf_ offset:0 atIndex:1];
+    [enc setBuffer:cBuf offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+
+void FluidRenderer::encodeCull(id<MTLCommandBuffer> cmdBuf, id<MTLBuffer> posBuf, id<MTLBuffer> visReadBuf,
+                               id<MTLBuffer> visWriteBuf, id<MTLBuffer> activeBinsBuf, id<MTLBuffer> binBoundsBuf,
+                               id<MTLBuffer> b6IndBuf, uint32_t activeBinsCap, uint32_t numParticles, uint32_t frameSlot) {
+    if (numParticles == 0) return;
+    id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    appendCull(enc, posBuf, visReadBuf, visWriteBuf, activeBinsBuf, binBoundsBuf, b6IndBuf, activeBinsCap, numParticles, frameSlot);
     [enc endEncoding];
 }
 
 void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
-                                 MTLRenderPassDescriptor* viewPassDesc,
                                  id<MTLTexture> drawableTex,
                                  const RiverScene& river,
                                  id<MTLBuffer> ducks, id<MTLBuffer> duckArgs,
@@ -380,7 +616,9 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
                                  uint32_t frameSlot) {
     uint32_t dw = (uint32_t)drawableTex.width;
     uint32_t dh = (uint32_t)drawableTex.height;
-    resize(dw, dh);
+    uint32_t tw = dw, th = dh;
+    scaledExtent(dw, dh, renderScale_, tw, th);
+    resize(tw, th);
     id<MTLBuffer> uBuf = uniformBufs_[frameSlot % kMaxInFlight];
 
     const auto& u = *static_cast<const RenderUniforms*>(uBuf.contents);
@@ -390,14 +628,7 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         cachedView_ = u.view;
         cachedProj_ = u.proj;
         cachedRiver_ = river;
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = staticColor_;
-        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.depthAttachment.texture = staticDepth_;
-        pass.depthAttachment.loadAction = MTLLoadActionDontCare;
-        pass.depthAttachment.storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:pass];
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:staticPassDesc_];
         [enc setRenderPipelineState:scenePSO_];
         [enc setDepthStencilState:depthAlwaysWrite_];
         [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
@@ -414,7 +645,35 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentTexture:alpsEnvCube_ atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:324 instanceCount:RIVER_BOX_COUNT];
         [enc endEncoding];
+
+        id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+        [cenc setComputePipelineState:bakeStaticCoverPSO_];
+        [cenc setTexture:staticDepth_ atIndex:0];
+        [cenc setBuffer:uBuf offset:0 atIndex:1];
+        [cenc setBuffer:staticCoverBuf_ offset:0 atIndex:8];
+        [cenc dispatchThreadgroups:MTLSizeMake((hiZFmin2W_ + 15u) / 16u, (hiZFmin2H_ + 15u) / 16u, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [cenc endEncoding];
+        staticCoverView_ = u.view;
+        staticCoverProj_ = u.proj;
+        staticCoverRiver_ = river;
+        staticCoverReady_ = true;
+        bgCacheValid_ = false;
+        thickCacheValid_ = false;
     }
+
+    auto drawDucks = [&](id<MTLRenderCommandEncoder> enc) {
+        [enc setRenderPipelineState:duckPSO_];
+        [enc setDepthStencilState:depthLessWrite_];
+        [enc setVertexBuffer:uBuf offset:0 atIndex:0];
+        [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
+        [enc setFragmentTexture:staticDepth_ atIndex:0];
+        [enc setCullMode:MTLCullModeBack];
+        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [enc setVertexBuffer:ducks offset:0 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:duckArgs indirectBufferOffset:0];
+        [enc setCullMode:MTLCullModeNone];
+    };
 
     auto drawScene = [&](id<MTLRenderCommandEncoder> enc) {
         [enc setRenderPipelineState:copyScenePSO_];
@@ -422,21 +681,10 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentTexture:staticColor_ atIndex:0];
         [enc setFragmentTexture:staticDepth_ atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-        if (numParticles) {
-            [enc setRenderPipelineState:duckPSO_];
-            [enc setDepthStencilState:depthLessWrite_];
-            [enc setVertexBuffer:uBuf offset:0 atIndex:0];
-            [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
-            [enc setCullMode:MTLCullModeBack];
-            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-            [enc setVertexBuffer:ducks offset:0 atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:duckArgs indirectBufferOffset:0];
-            [enc setCullMode:MTLCullModeNone];
-        }
+        if (numParticles) drawDucks(enc);
     };
 
-    auto runBloomAndTonemap = [&](id<MTLTexture> hdrSrc) {
+    auto runBloomAndTonemap = [&](id<MTLTexture> hdrSrc, bool skipDown0) {
         // Dual-Kawase HDR Bloom (3 mip pyramid: half -> quarter -> eighth -> quarter -> half)
         {
             id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
@@ -447,10 +695,12 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
                      threadsPerThreadgroup:tg];
             };
 
-            [cenc setComputePipelineState:bloomDown0PSO_];
-            [cenc setTexture:hdrSrc atIndex:0];
-            [cenc setTexture:bloomDown_[0] atIndex:1];
-            disp(bloomDown_[0]);
+            if (!skipDown0) {
+                [cenc setComputePipelineState:bloomDown0PSO_];
+                [cenc setTexture:hdrSrc atIndex:0];
+                [cenc setTexture:bloomDown_[0] atIndex:1];
+                disp(bloomDown_[0]);
+            }
 
             [cenc setComputePipelineState:bloomDownPSO_];
             [cenc setTexture:bloomDown_[0] atIndex:0];
@@ -476,12 +726,9 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
 
         // Unified AgX Tone-Map + Bloom + Vignette -> BGRA8Unorm Drawable
         {
-            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = drawableTex;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            tonemapPassDesc_.colorAttachments[0].texture = drawableTex;
 
-            id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
+            id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:tonemapPassDesc_];
             [enc setRenderPipelineState:tonemapPSO_];
             [enc setDepthStencilState:depthDisabled_];
             [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
@@ -492,92 +739,117 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         }
     };
 
-    if (!fluidMode || numParticles == 0) {
-        // Single pass: HDRI backdrop + river + PBR particle droplets
-        {
-            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = hdrColorTex_;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            rpd.depthAttachment.texture = bgDepthTex_;
-            rpd.depthAttachment.loadAction = MTLLoadActionClear;
-            rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
-            rpd.depthAttachment.clearDepth = 1.0;
-
-            id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-            drawScene(enc);
-            if (numParticles > 0) {
-                [enc setRenderPipelineState:spherePSO_];
-                [enc setDepthStencilState:depthLessWrite_];
-                [enc setVertexBuffer:visibleBuf_ offset:0 atIndex:0];
-                [enc setVertexBuffer:uBuf offset:0 atIndex:1];
-                [enc setFragmentBuffer:uBuf offset:0 atIndex:1];
-                [enc setFragmentTexture:alpsEnvCube_ atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypePoint indirectBuffer:drawArgsBuf_ indirectBufferOffset:0];
-            }
-            [enc endEncoding];
-        }
-
-        runBloomAndTonemap(hdrColorTex_);
+    if (numParticles == 0) {
+        bgCacheValid_ = false;
+        thickCacheValid_ = false;
+        runBloomAndTonemap(staticColor_, false);
         return;
     }
 
-    // Pass 1: HDRI backdrop + river (Linear HDR)
-    {
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = bgColorTex_;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.depthAttachment.texture = bgDepthTex_;
-        rpd.depthAttachment.loadAction = MTLLoadActionClear;
-        rpd.depthAttachment.storeAction = MTLStoreActionStore;
-        rpd.depthAttachment.clearDepth = 1.0;
+    if (!fluidMode) {
+        bgCacheValid_ = false;
+        thickCacheValid_ = false;
+        {
+            id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:singleHdrPassDesc_];
+            drawScene(enc);
+            [enc setRenderPipelineState:spherePSO_];
+            [enc setDepthStencilState:depthLessWrite_];
+            [enc setVertexBuffer:visibleBuf_ offset:0 atIndex:0];
+            [enc setVertexBuffer:uBuf offset:0 atIndex:1];
+            [enc setFragmentBuffer:uBuf offset:0 atIndex:1];
+            [enc setFragmentTexture:alpsEnvCube_ atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypePoint indirectBuffer:drawArgsBuf_ indirectBufferOffset:0];
+            [enc endEncoding];
+        }
 
-        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-        drawScene(enc);
-        [enc endEncoding];
+        runBloomAndTonemap(hdrColorTex_, false);
+        return;
     }
 
-    // Pass 2: Point-Sprite Conservative-Depth Fluid Surface Splat (rg32float)
+    bool canIncremental = bgCacheValid_ && prevDuckBuf_ && prevDuckBuf_.length >= ducks.length;
+    bgPassDesc_.colorAttachments[0].loadAction = canIncremental ? MTLLoadActionLoad : MTLLoadActionDontCare;
+    bgPassDesc_.colorAttachments[1].loadAction = canIncremental ? MTLLoadActionLoad : MTLLoadActionDontCare;
     {
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = fluidDepthA_;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(1e5, 0.0, 0.0, 0.0);
-        rpd.depthAttachment.texture = fluidZTex_;
-        rpd.depthAttachment.loadAction = MTLLoadActionClear;
-        rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
-        rpd.depthAttachment.clearDepth = 1.0;
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:bgPassDesc_];
+        if (canIncremental) {
+            [enc setRenderPipelineState:seedDepthTbdrPSO_];
+            [enc setDepthStencilState:depthAlwaysWrite_];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-        [enc setRenderPipelineState:fluidDepthPSO_];
+            [enc setRenderPipelineState:duckRestoreBgPSO_];
+            [enc setCullMode:MTLCullModeFront];
+            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+            [enc setVertexBuffer:uBuf offset:0 atIndex:0];
+            [enc setVertexBuffer:prevDuckBuf_ offset:0 atIndex:1];
+            [enc setFragmentTexture:staticColor_ atIndex:0];
+            [enc setFragmentTexture:staticDepth_ atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:prevDuckArgs_ indirectBufferOffset:0];
+        } else {
+            [enc setRenderPipelineState:copySceneBgPSO_];
+            [enc setDepthStencilState:depthAlwaysWrite_];
+            [enc setFragmentTexture:staticColor_ atIndex:0];
+            [enc setFragmentTexture:staticDepth_ atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+
+        [enc setRenderPipelineState:duckBgPSO_];
+        [enc setDepthStencilState:depthLessWrite_];
+        [enc setVertexBuffer:uBuf offset:0 atIndex:0];
+        [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
+        [enc setFragmentTexture:staticDepth_ atIndex:0];
+        [enc setCullMode:MTLCullModeBack];
+        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [enc setVertexBuffer:ducks offset:0 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:duckArgs indirectBufferOffset:0];
+        [enc setCullMode:MTLCullModeNone];
+
+        [enc setRenderPipelineState:fluidDepthMergedPSO_];
         [enc setDepthStencilState:depthLessWrite_];
         [enc setVertexBuffer:visibleBuf_ offset:0 atIndex:0];
         [enc setVertexBuffer:uBuf offset:0 atIndex:1];
         [enc setFragmentBuffer:uBuf offset:0 atIndex:1];
-        [enc setFragmentTexture:bgDepthTex_ atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypePoint indirectBuffer:drawArgsBuf_ indirectBufferOffset:0];
         [enc endEncoding];
     }
 
-    // Pass 3: Half-Res Point-Sprite Additive Thickness Splat (r16float)
+    bool canThickIncremental = canIncremental && thickCacheValid_;
+    fluidThickPassDesc_.depthAttachment.loadAction = canThickIncremental ? MTLLoadActionLoad : MTLLoadActionDontCare;
     {
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = thickTex_;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-
-        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:fluidThickPassDesc_];
+        [enc setDepthStencilState:depthAlwaysWrite_];
+        [enc setFragmentTexture:bgDepthR32_ atIndex:0];
+        if (canThickIncremental) {
+            [enc setRenderPipelineState:duckThickRestorePSO_];
+            [enc setCullMode:MTLCullModeFront];
+            [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+            [enc setVertexBuffer:uBuf offset:0 atIndex:0];
+            [enc setVertexBuffer:prevDuckBuf_ offset:0 atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:prevDuckArgs_ indirectBufferOffset:0];
+            [enc setVertexBuffer:ducks offset:0 atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:duckArgs indirectBufferOffset:0];
+            [enc setCullMode:MTLCullModeNone];
+        } else {
+            [enc setRenderPipelineState:thickDepthDownsamplePSO_];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
         [enc setRenderPipelineState:fluidThickPSO_];
-        [enc setDepthStencilState:depthDisabled_];
+        [enc setDepthStencilState:depthLessEqualNoWrite_];
         [enc setVertexBuffer:visibleBuf_ offset:0 atIndex:0];
         [enc setVertexBuffer:uBuf offset:0 atIndex:1];
-        [enc setFragmentBuffer:uBuf offset:0 atIndex:1];
-        [enc setFragmentTexture:bgDepthTex_ atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypePoint indirectBuffer:drawArgsBuf_ indirectBufferOffset:0];
+        [enc drawPrimitives:MTLPrimitiveTypePoint indirectBuffer:thickDrawArgsBuf_ indirectBufferOffset:0];
         [enc endEncoding];
+        thickCacheValid_ = true;
+    }
+
+    if (!prevDuckBuf_ || prevDuckBuf_.length < ducks.length) {
+        prevDuckBuf_ = [device_ newBufferWithLength:ducks.length options:MTLResourceStorageModePrivate];
+    }
+    if (prevDuckBuf_) {
+        id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+        [blit copyFromBuffer:ducks sourceOffset:0 toBuffer:prevDuckBuf_ destinationOffset:0 size:ducks.length];
+        [blit copyFromBuffer:duckArgs sourceOffset:0 toBuffer:prevDuckArgs_ destinationOffset:0 size:sizeof(DrawIndirectArgs)];
+        [blit endEncoding];
+        bgCacheValid_ = true;
     }
 
     // Pass 4a: 3-Pass Narrow-Range Depth Filter (H2 -> V2 -> Fused H1+V1 into fluidDepthB_)
@@ -601,48 +873,28 @@ void FluidRenderer::encodeRender(id<MTLCommandBuffer> cmdBuf,
         [cenc setComputePipelineState:smoothFineFusedPSO_];
         [cenc setTexture:fluidDepthA_ atIndex:0];
         [cenc setTexture:fluidDepthB_ atIndex:1];
-        [cenc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        [cenc endEncoding];
-    }
-
-    // Pass 4b: Separate Encoder for Half-Res Thickness Blur (overlaps with 4a on Apple9!)
-    {
-        id<MTLComputeCommandEncoder> cenc = [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-        MTLSize hgrid = MTLSizeMake((std::max(1u, texW_ >> 1) + 15u) / 16u,
-                                    (std::max(1u, texH_ >> 1) + 15u) / 16u, 1);
-        [cenc setComputePipelineState:thickBlurHPSO_];
-        [cenc setTexture:thickTex_ atIndex:0];
-        [cenc setTexture:thickTexB_ atIndex:1];
-        [cenc dispatchThreadgroups:hgrid threadsPerThreadgroup:tg];
-
-        [cenc setComputePipelineState:thickBlurVPSO_];
-        [cenc setTexture:thickTexB_ atIndex:0];
-        [cenc setTexture:thickTex_ atIndex:1];
-        [cenc dispatchThreadgroups:hgrid threadsPerThreadgroup:tg];
+        [cenc dispatchThreadgroups:MTLSizeMake((texW_ + 7u) / 8u, (texH_ + 31u) / 32u, 1)
+             threadsPerThreadgroup:MTLSizeMake(8, 32, 1)];
         [cenc endEncoding];
     }
 
     // Pass 5: Photorealistic Floating Sky-Water Composite into Linear HDR Buffer
     {
-        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = hdrColorTex_;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-
-        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:ssfrCompPassDesc_];
         [enc setRenderPipelineState:ssfrCompPSO_];
         [enc setDepthStencilState:depthDisabled_];
         [enc setFragmentBuffer:uBuf offset:0 atIndex:0];
         [enc setFragmentTexture:fluidDepthB_ atIndex:0];
         [enc setFragmentTexture:bgColorTex_ atIndex:1];
-        [enc setFragmentTexture:bgDepthTex_ atIndex:2];
+        [enc setFragmentTexture:bgDepthR32_ atIndex:2];
         [enc setFragmentTexture:thickTex_ atIndex:3];
         [enc setFragmentTexture:alpsEnvCube_ atIndex:4];
+        [enc setFragmentTexture:foamLut_ atIndex:5];
+        [enc setFragmentTexture:bloomDown_[0] atIndex:6];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
     }
 
     // Pass 6 + 7: Dual-Kawase HDR Bloom + Unified AgX Tone-Map -> Drawable
-    runBloomAndTonemap(hdrColorTex_);
+    runBloomAndTonemap(hdrColorTex_, true);
 }

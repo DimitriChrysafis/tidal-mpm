@@ -20,6 +20,10 @@
 #include <memory>
 #include <chrono>
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cerrno>
+#include <cctype>
 
 static id<MTLLibrary> loadShaderLibrary(id<MTLDevice> device) {
     NSError* err = nil;
@@ -97,7 +101,9 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
                                          const MLSMPMSimulator& sim,
                                          uint32_t w, uint32_t h,
                                          float radius,
-                                         bool fluidMode) {
+                                         bool fluidMode,
+                                         float thickScale = 1.0f,
+                                         float densityInvCbrt = 1.0f) {
     RenderUniforms u = {};
     u.texel_size      = simd_make_float2(1.0f / (float)std::max(1u, w), 1.0f / (float)std::max(1u, h));
     u.sphere_diameter = radius * 2.0f;
@@ -108,11 +114,12 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
     u.inv_view        = cam.invView;
     u.camera_pos_time = simd_make_float4(cam.position.x, cam.position.y, cam.position.z, sim.simTime);
     u.light_params    = simd_make_float4(1.0f, 0.30f, 1.0f, 0.0f);
-    u.render_flags    = simd_make_float4(fluidMode ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+    u.render_flags    = simd_make_float4(fluidMode ? 1.0f : 0.0f, thickScale, 0.0f, densityInvCbrt);
     return u;
 }
 
-static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const std::string& outDir) {
+static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library,
+                             const std::string& outDir, uint32_t benchParticles) {
     NSError* error = nil;
     NSString* path = [NSString stringWithUTF8String:outDir.c_str()];
     if (![[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:&error]) {
@@ -121,8 +128,10 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
     EnvironmentAssets env = loadEnvironment(device, queue);
-    MLSMPMSimulator sim(device, library);
-    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, env);
+    MLSMPMSimulator sim(device, library, benchParticles);
+    FluidRenderer renderer(device, library, MTLPixelFormatBGRA8Unorm, env, sim.capacity());
+    renderer.setRenderScale(1.0f);
+    const float radius = sim.recommendedRadius();
 
     const uint32_t W = 1600, H = 1000;
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -142,14 +151,19 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         for (int f = 0; f < warmup + samples; ++f) {
             @autoreleasepool {
                 uint32_t s = slot++ % FluidRenderer::kMaxInFlight;
-                renderer.updateUniforms(makeRenderUniforms(cam, sim, W, H, 0.78f, fluid), s);
+                renderer.updateUniforms(makeRenderUniforms(cam, sim, W, H, radius, fluid,
+                                                           sim.thickScale(), sim.densityInvCbrt()), s);
                 bool markAll = sim.consumeMarkAllFlag() || f == 0;
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 sim.step(cb, 1.0f / 120.0f, s, [&](id<MTLBlitCommandEncoder> blit, uint32_t n) {
-                    renderer.prepareCull(blit, n, s, sim.frameIndex(), markAll);
+                    renderer.prepareCull(blit, n, s, sim.frameIndex(), markAll, sim.river);
+                }, [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> posBuf, id<MTLBuffer> visRead, id<MTLBuffer> visWrite, uint32_t n) {
+                    renderer.ensureCapacity(sim.capacity());
+                    renderer.appendCull(enc, posBuf, visRead, visWrite,
+                                        sim.activeBinsBuffer(), sim.binBoundsBuffer(), sim.b6IndirectBuffer(),
+                                        sim.activeBinsCap(), n, s);
                 });
-                renderer.encodeCull(cb, sim.activePosBuffer(), sim.activeVisFlagBuffer(), sim.numParticles, s);
-                renderer.encodeRender(cb, nil, offscreenTex, sim.river, sim.ducks(), sim.duckArgs(),
+                renderer.encodeRender(cb, offscreenTex, sim.river, sim.ducks(), sim.duckArgs(),
                                       sim.numParticles, fluid, s);
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -274,6 +288,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 @interface AppDelegate : NSObject <NSApplicationDelegate, MTKViewDelegate>
 @end
 
+static constexpr float kAutoLevels[5] = { 1.0f, 0.85f, 0.75f, 0.625f, 0.50f };
+
 @implementation AppDelegate {
     NSWindow* _window;
     SimMTKView* _mtkView;
@@ -285,7 +301,9 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
     NSTextField* _hudLabel;
     NSButton* _fluidCheck;
+    NSButton* _autoScaleCheck;
     NSButton* _moveCheck;
+    NSButton* _addBtn;
     simd_float2 _dragOffset;
     float _normalSpeed;
     NSButton* _pauseBtn;
@@ -294,9 +312,22 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     NSSlider* _radiusSlider;
 
     bool _fluidMode;
+    bool _autoScaleEnabled;
     bool _paused;
+    bool _radiusTouched;
     float _particleRadius;
     bool _keys[256];
+
+    int _autoLevel;
+    std::atomic<double> _lastGpuMs;
+    std::atomic<uint64_t> _gpuSeq;
+    uint64_t _seenGpuSeq;
+    double _gpuMsEma;
+    int _autoWarmup;
+    int _slowWindows;
+    int _fastWindows;
+    std::chrono::steady_clock::time_point _lastAutoWindowTime;
+    std::chrono::steady_clock::time_point _lastAutoStepTime;
 
     std::chrono::steady_clock::time_point _lastFrameTime;
     std::chrono::steady_clock::time_point _fpsWindowStart;
@@ -304,6 +335,15 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     float _displayedFps;
     dispatch_semaphore_t _inFlightSem;
     uint32_t _frameSlot;
+    bool _pausedCullValid;
+    simd_float4x4 _lastCullView;
+    simd_float4x4 _lastCullProj;
+    float _lastCullRadius;
+    bool _lastCullFluid;
+    uint32_t _lastCullParticles;
+    uint32_t _lastCullW;
+    uint32_t _lastCullH;
+    RiverScene _lastCullRiver;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
@@ -317,17 +357,29 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _frameSlot = 0;
     EnvironmentAssets env = loadEnvironment(_device, _queue);
     _sim = std::make_unique<MLSMPMSimulator>(_device, library);
-    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, env);
+    _renderer = std::make_unique<FluidRenderer>(_device, library, MTLPixelFormatBGRA8Unorm, env, _sim->capacity());
 
     _normalSpeed = 1;
     _fluidMode = true;
+    _autoScaleEnabled = true;
     _paused = false;
+    _radiusTouched = false;
     _particleRadius = 0.78f;
+    _autoLevel = 0;
+    _lastGpuMs.store(-1.0, std::memory_order_relaxed);
+    _gpuSeq.store(0, std::memory_order_relaxed);
+    _seenGpuSeq = 0;
+    _gpuMsEma = -1.0;
+    _autoWarmup = 0;
+    _slowWindows = 0;
+    _fastWindows = 0;
     memset(_keys, 0, sizeof(_keys));
     _fpsFrames = 0;
     _displayedFps = 120.0f;
     _lastFrameTime = std::chrono::steady_clock::now();
     _fpsWindowStart = _lastFrameTime;
+    _lastAutoWindowTime = _lastFrameTime;
+    _lastAutoStepTime = _lastFrameTime;
 
     NSRect frame = NSMakeRect(0, 0, 1440, 900);
     _window = [[NSWindow alloc] initWithContentRect:frame
@@ -396,6 +448,10 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
             [s onResetRiver:nil];
         } else if ([c isEqualToString:@"u"]) {
             [s onSpawnDucks:nil];
+        } else if ([c isEqualToString:@"a"]) {
+            [s onAddParticles:nil];
+        } else if ([c isEqualToString:@"g"]) {
+            [s->_autoScaleCheck performClick:nil];
         } else if ([c isEqualToString:@"m"]) {
             [s->_moveCheck performClick:nil];
         } else if ([c isEqualToString:@"f"]) {
@@ -423,7 +479,7 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 }
 
 - (void)buildHUD {
-    NSVisualEffectView* pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(14, 900 - 44, 360, 30)];
+    NSVisualEffectView* pill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(14, 900 - 44, 420, 30)];
     pill.material = NSVisualEffectMaterialHUDWindow;
     pill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
     pill.state = NSVisualEffectStateActive;
@@ -432,13 +488,13 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     pill.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
 
     _hudLabel = [NSTextField labelWithString:@"River Rapids"];
-    _hudLabel.frame = NSMakeRect(10, 6, 340, 18);
+    _hudLabel.frame = NSMakeRect(10, 6, 400, 18);
     _hudLabel.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
     _hudLabel.textColor = [NSColor colorWithRed:0.88 green:0.96 blue:0.99 alpha:1.0];
     [pill addSubview:_hudLabel];
     [_mtkView addSubview:pill];
 
-    CGFloat pw = 236.0, ph = 322.0;
+    CGFloat pw = 236.0, ph = 378.0;
     NSVisualEffectView* panel = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(1440 - pw - 14, 900 - ph - 14, pw, ph)];
     panel.material = NSVisualEffectMaterialHUDWindow;
     panel.blendingMode = NSVisualEffectBlendingModeWithinWindow;
@@ -452,6 +508,12 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     _fluidCheck.frame = NSMakeRect(12, y, pw - 24, 20);
     _fluidCheck.state = NSControlStateValueOn;
     [panel addSubview:_fluidCheck];
+    y -= 28;
+
+    _autoScaleCheck = [NSButton checkboxWithTitle:@"Auto Scale (G)" target:self action:@selector(onAutoScaleToggle:)];
+    _autoScaleCheck.frame = NSMakeRect(12, y, pw - 24, 20);
+    _autoScaleCheck.state = _autoScaleEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [panel addSubview:_autoScaleCheck];
     y -= 28;
 
     _moveCheck = [NSButton checkboxWithTitle:@"Move Planks (M)" target:self action:@selector(onMoveToggle:)];
@@ -484,6 +546,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         [panel addSubview:b];
         return b;
     };
+    _addBtn = addBtn(@"Add 1M Particles (A)", 12, pw - 24, @selector(onAddParticles:));
+    y -= 28;
     addBtn(@"Spawn Ducks (U)", 12, pw - 24, @selector(onSpawnDucks:));
     y -= 28;
     addBtn(@"Reset Planks", 12, pw - 24, @selector(onResetPlanks:));
@@ -496,8 +560,52 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     [_mtkView addSubview:panel];
 }
 
+- (void)resetAutoGovernor {
+    _slowWindows = 0;
+    _fastWindows = 0;
+    _gpuMsEma = -1.0;
+    _autoWarmup = 0;
+    _lastAutoWindowTime = std::chrono::steady_clock::now();
+}
+
+- (void)updateAddButtonTitle {
+    if (!_addBtn) return;
+    if (_sim->targetParticles() >= _sim->maxParticles()) {
+        _addBtn.title = [NSString stringWithFormat:@"Max Particles (%.0fM)", (double)_sim->maxParticles() * 1e-6];
+    } else {
+        _addBtn.title = @"Add 1M Particles (A)";
+    }
+}
+
 - (void)onFluidToggle:(NSButton*)sender {
     _fluidMode = (sender.state == NSControlStateValueOn);
+    [self resetAutoGovernor];
+    [_window makeFirstResponder:_mtkView];
+}
+
+- (void)onAutoScaleToggle:(NSButton*)sender {
+    _autoScaleEnabled = (sender.state == NSControlStateValueOn);
+    if (!_autoScaleEnabled) {
+        _autoLevel = 0;
+        _renderer->setRenderScale(kAutoLevels[0]);
+    }
+    [self resetAutoGovernor];
+    [_window makeFirstResponder:_mtkView];
+}
+
+- (void)onAddParticles:(id)sender {
+    if (_sim->addParticles(1000000u) > 0) {
+        if (!_radiusTouched) {
+            _particleRadius = _sim->recommendedRadius();
+            _radiusSlider.floatValue = _particleRadius;
+        }
+        if (_paused) {
+            _paused = false;
+            _pauseBtn.title = @"Pause (P)";
+        }
+        [self resetAutoGovernor];
+    }
+    [self updateAddButtonTitle];
     [_window makeFirstResponder:_mtkView];
 }
 
@@ -524,6 +632,8 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 - (void)onResetRiver:(id)sender {
     releasePlank(_sim->river);
     _sim->resetRiver();
+    [self resetAutoGovernor];
+    [self updateAddButtonTitle];
     [_window makeFirstResponder:_mtkView];
 }
 
@@ -531,12 +641,14 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
     releasePlank(_sim->river);
     _paused = !_paused;
     _pauseBtn.title = _paused ? @"Resume (P)" : @"Pause (P)";
+    if (!_paused) [self resetAutoGovernor];
     [_window makeFirstResponder:_mtkView];
 }
 
 - (void)onSliderChanged:(id)sender {
     setRiverSlope(_sim->river, std::round(_slopeSlider.floatValue * 2) * 0.5f);
     _sim->timeScale = std::round(_slowSlider.floatValue * 20) * 0.05f;
+    if (sender == _radiusSlider) _radiusTouched = true;
     _particleRadius = _radiusSlider.floatValue;
     [_window makeFirstResponder:_mtkView];
 }
@@ -544,7 +656,10 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 - (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size {
     if (size.width > 0 && size.height > 0) {
         _camera.setAspect((float)size.width, (float)size.height);
-        _renderer->resize((uint32_t)size.width, (uint32_t)size.height);
+        uint32_t rw = 0, rh = 0;
+        FluidRenderer::scaledExtent((uint32_t)size.width, (uint32_t)size.height, _renderer->renderScale(), rw, rh);
+        _renderer->resize(rw, rh);
+        [self resetAutoGovernor];
     }
 }
 
@@ -567,15 +682,68 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         _camera.move(fwd, rgt, up, dt);
     }
 
+    uint64_t seq = _gpuSeq.load(std::memory_order_acquire);
+    if (seq != _seenGpuSeq) {
+        _seenGpuSeq = seq;
+        double sample = _lastGpuMs.load(std::memory_order_relaxed);
+        if (!_paused && sample > 0.0 && sample < 1000.0) {
+            _autoWarmup++;
+            _gpuMsEma = _gpuMsEma < 0.0 ? sample : (_gpuMsEma * 0.90 + sample * 0.10);
+        }
+    }
+    if (_autoScaleEnabled && !_paused && _autoWarmup >= 30 && _gpuMsEma >= 0.0) {
+        float winElapsed = std::chrono::duration<float>(now - _lastAutoWindowTime).count();
+        float stepCooldown = std::chrono::duration<float>(now - _lastAutoStepTime).count();
+        if (winElapsed >= 0.5f) {
+            _lastAutoWindowTime = now;
+            if (_gpuMsEma > 10.5) {
+                _slowWindows++;
+                _fastWindows = 0;
+                int needWindows = (_gpuMsEma > 15.5) ? 2 : 3;
+                float needCooldown = (_gpuMsEma > 15.5) ? 1.0f : 2.0f;
+                if (_slowWindows >= needWindows && _autoLevel < 4 && stepCooldown >= needCooldown) {
+                    _autoLevel++;
+                    _renderer->setRenderScale(kAutoLevels[_autoLevel]);
+                    _slowWindows = _fastWindows = 0;
+                    _gpuMsEma = -1.0;
+                    _lastAutoStepTime = now;
+                }
+            } else if (_gpuMsEma < 6.5) {
+                _fastWindows++;
+                _slowWindows = 0;
+                if (_fastWindows >= 6 && _autoLevel > 0 && stepCooldown >= 2.0f) {
+                    _autoLevel--;
+                    _renderer->setRenderScale(kAutoLevels[_autoLevel]);
+                    _slowWindows = _fastWindows = 0;
+                    _gpuMsEma = -1.0;
+                    _lastAutoStepTime = now;
+                }
+            } else {
+                _slowWindows = 0;
+                _fastWindows = 0;
+            }
+        }
+    }
+
     uint32_t slot = _frameSlot++ % FluidRenderer::kMaxInFlight;
     uint32_t w = (uint32_t)drawable.texture.width;
     uint32_t h = (uint32_t)drawable.texture.height;
-    RenderUniforms ru = makeRenderUniforms(_camera, *_sim, w, h, _particleRadius, _fluidMode);
+    uint32_t rw = w, rh = h;
+    FluidRenderer::scaledExtent(w, h, _renderer->renderScale(), rw, rh);
+    _renderer->resize(rw, rh);
+    RenderUniforms ru = makeRenderUniforms(_camera, *_sim, rw, rh, _particleRadius, _fluidMode,
+                                           _sim->thickScale(), _sim->densityInvCbrt());
     _renderer->updateUniforms(ru, slot);
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     dispatch_semaphore_t sem = _inFlightSem;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull) {
+    AppDelegate* strongSelf = self;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull doneCb) {
+        double gpuMs = (doneCb.GPUEndTime - doneCb.GPUStartTime) * 1000.0;
+        if (gpuMs > 0.0 && gpuMs < 1000.0) {
+            strongSelf->_lastGpuMs.store(gpuMs, std::memory_order_relaxed);
+            strongSelf->_gpuSeq.fetch_add(1, std::memory_order_release);
+        }
         dispatch_semaphore_signal(sem);
     }];
 
@@ -583,17 +751,47 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         bool markAll = _sim->consumeMarkAllFlag();
         _sim->step(cb, dt, slot,
                    [&](id<MTLBlitCommandEncoder> blit, uint32_t n) {
-                       _renderer->prepareCull(blit, n, slot, _sim->frameIndex(), markAll);
+                       _renderer->prepareCull(blit, n, slot, _sim->frameIndex(), markAll, _sim->river);
+                   },
+                   [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> posBuf, id<MTLBuffer> visRead, id<MTLBuffer> visWrite, uint32_t n) {
+                       _renderer->ensureCapacity(_sim->capacity());
+                       _renderer->appendCull(enc, posBuf, visRead, visWrite,
+                                             _sim->activeBinsBuffer(), _sim->binBoundsBuffer(), _sim->b6IndirectBuffer(),
+                                             _sim->activeBinsCap(), n, slot);
                    });
-        _renderer->encodeCull(cb, _sim->activePosBuffer(), _sim->activeVisFlagBuffer(), _sim->numParticles, slot);
-    } else if (_sim->numParticles > 0) {
+        _pausedCullValid = false;
+    } else if (_sim->numParticles > 0 &&
+               (!_pausedCullValid ||
+                _lastCullParticles != _sim->numParticles ||
+                _lastCullRadius != _particleRadius ||
+                _lastCullFluid != _fluidMode ||
+                _lastCullW != rw ||
+                _lastCullH != rh ||
+                memcmp(&_lastCullView, &ru.view, sizeof(ru.view)) ||
+                memcmp(&_lastCullProj, &ru.proj, sizeof(ru.proj)) ||
+                memcmp(&_lastCullRiver, &_sim->river, sizeof(RiverScene)))) {
+        id<MTLBuffer> visWrite = _sim->nextVisFlagBuffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        _renderer->prepareCull(blit, _sim->numParticles, slot, _sim->frameIndex(), true);
+        [blit fillBuffer:visWrite range:NSMakeRange(0, (size_t)((_sim->numParticles + 31u) >> 5u) * 4u) value:0];
+        _renderer->prepareCull(blit, _sim->numParticles, slot, _sim->frameIndex(), true, _sim->river);
         [blit endEncoding];
-        _renderer->encodeCull(cb, _sim->activePosBuffer(), _sim->activeVisFlagBuffer(), _sim->numParticles, slot);
+        _renderer->ensureCapacity(_sim->capacity());
+        _renderer->encodeCull(cb, _sim->activePosBuffer(), _sim->activeVisFlagBuffer(), visWrite,
+                              _sim->activeBinsBuffer(), _sim->binBoundsBuffer(), _sim->b6IndirectBuffer(),
+                              _sim->activeBinsCap(), _sim->numParticles, slot);
+        _sim->advanceVisFlag();
+        _lastCullView = ru.view;
+        _lastCullProj = ru.proj;
+        _lastCullRadius = _particleRadius;
+        _lastCullFluid = _fluidMode;
+        _lastCullParticles = _sim->numParticles;
+        _lastCullW = rw;
+        _lastCullH = rh;
+        _lastCullRiver = _sim->river;
+        _pausedCullValid = true;
     }
 
-    _renderer->encodeRender(cb, view.currentRenderPassDescriptor, drawable.texture,
+    _renderer->encodeRender(cb, drawable.texture,
                             _sim->river, _sim->ducks(), _sim->duckArgs(),
                             _sim->numParticles, _fluidMode, slot);
     [cb presentDrawable:drawable];
@@ -605,8 +803,14 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
         _displayedFps = (float)_fpsFrames / fpsElapsed;
         _fpsFrames = 0;
         _fpsWindowStart = now;
-        _hudLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS | %.2fM particles | River Rapids %.1f°",
-                                 _displayedFps, (float)_sim->numParticles * 1e-6f, _sim->river.slope];
+        float sc = _renderer->renderScale();
+        if (sc < 0.999f) {
+            _hudLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS | %.2fM particles | %.2fx | River Rapids %.1f°",
+                                     _displayedFps, (float)_sim->numParticles * 1e-6f, sc, _sim->river.slope];
+        } else {
+            _hudLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS | %.2fM particles | River Rapids %.1f°",
+                                     _displayedFps, (float)_sim->numParticles * 1e-6f, _sim->river.slope];
+        }
     }
 }
 
@@ -617,11 +821,39 @@ static int runHeadlessVerify(id<MTLDevice> device, id<MTLLibrary> library, const
 
 int main(int argc, const char* argv[]) {
     @autoreleasepool {
-        if (argc >= 3 && std::string(argv[1]) == "--bench-dir") {
+        std::string benchDir;
+        uint32_t benchParticles = MLSMPMSimulator::kDefaultParticles;
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--bench-dir" && i + 1 < argc) {
+                benchDir = argv[++i];
+            } else if (arg == "--bench-particles" && i + 1 < argc) {
+                const char* s = argv[++i];
+                if (!s || !*s) {
+                    fprintf(stderr, "Invalid --bench-particles value: empty\n");
+                    return 1;
+                }
+                for (const char* p = s; *p; ++p) {
+                    if (!std::isdigit((unsigned char)*p)) {
+                        fprintf(stderr, "Invalid --bench-particles value: %s\n", s);
+                        return 1;
+                    }
+                }
+                errno = 0;
+                char* end = nullptr;
+                unsigned long long v = std::strtoull(s, &end, 10);
+                if (errno != 0 || !end || *end != '\0' || v == 0) {
+                    fprintf(stderr, "Invalid --bench-particles value: %s\n", s);
+                    return 1;
+                }
+                benchParticles = (uint32_t)std::min<unsigned long long>(v, MLSMPMSimulator::kHardMaxParticles);
+            }
+        }
+        if (!benchDir.empty()) {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
             id<MTLLibrary> lib = loadShaderLibrary(dev);
             if (!dev || !lib) return 1;
-            return runHeadlessVerify(dev, lib, argv[2]);
+            return runHeadlessVerify(dev, lib, benchDir, benchParticles);
         }
 
         [NSApplication sharedApplication];

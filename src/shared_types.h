@@ -33,6 +33,8 @@ using namespace metal;
 #define GRID_Y (BLOCKS_Y * 8)
 #define GRID_Z (BLOCKS_Z * 8)
 #define TOTAL_BLOCKS (BLOCKS_X * BLOCKS_Y * BLOCKS_Z)
+#define BRICK_MAP_SIZE (TOTAL_BLOCKS + 4)
+#define MAX_BRICKS 24576
 
 #define B6_X (BOX_X / 6)
 #define B6_Y (BOX_Y / 6)
@@ -40,7 +42,6 @@ using namespace metal;
 #define NUM_B6 (B6_X * B6_Y * B6_Z)
 #define NUM_B6_GROUPS ((NUM_B6 + 1023) / 1024)
 
-#define MAX_PARTICLES 2000000
 #define FP_MULT 1048576.0f
 #define INV_FP_MULT (1.0f / FP_MULT)
 
@@ -87,6 +88,8 @@ struct SimParams {
     uint32_t new_ducks;
     uint32_t duck_seed;
     float mother_bounce;
+    float particle_mass;
+    uint32_t emit_mode;
     RiverScene river;
 };
 
@@ -109,12 +112,29 @@ struct CullParams {
     uint32_t particle_count;
     uint32_t frame_index;
     uint32_t mark_all;
-    uint32_t pad0;
+    uint32_t gen_base;
+    uint32_t w;
+    uint32_t h;
+    uint32_t pad_w;
+    uint32_t pad_h;
+    uint32_t coarse_w;
+    uint32_t coarse_h;
+    uint32_t super_w;
+    uint32_t super_h;
+    uint32_t mega_w;
+    uint32_t mega_h;
+    uint32_t fmin2_w;
+    uint32_t fmin2_h;
+    uint32_t off_coarse;
+    uint32_t off_super;
+    uint32_t off_mega;
+    uint32_t off_fmin2;
+    uint32_t max_subchunks;
+    uint32_t visible_cap;
 };
 
 struct VisibleInstance {
-    SHARED_FLOAT3 view_position;
-    uint32_t packed_color_rim;
+    SHARED_UINT2 pos;
 };
 
 struct DrawIndirectArgs {

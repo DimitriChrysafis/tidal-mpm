@@ -20,7 +20,7 @@ static NSString* findEnvAsset(NSString* filename) {
     return nil;
 }
 
-static id<MTLTexture> loadBackdrop(id<MTLDevice> device, NSString* path) {
+static id<MTLTexture> loadBackdrop(id<MTLDevice> device, id<MTLBlitCommandEncoder> blit, NSString* path) {
     if (!path) return nil;
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], nullptr);
     if (!src) return nil;
@@ -40,15 +40,18 @@ static id<MTLTexture> loadBackdrop(id<MTLDevice> device, NSString* path) {
 
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
                                                                                   width:w height:h mipmapped:YES];
-    td.storageMode = MTLStorageModeShared;
+    td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [device newTextureWithDescriptor:td];
-    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px.data() bytesPerRow:w * 4];
+    id<MTLBuffer> stage = [device newBufferWithBytes:px.data() length:px.size() options:MTLResourceStorageModeShared];
+    [blit copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:w * 4 sourceBytesPerImage:px.size()
+              sourceSize:MTLSizeMake(w, h, 1) toTexture:tex destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
     return tex;
 }
 
 // Radiance .hdr (new-style RLE RGBE)
-static id<MTLTexture> loadRadiance(id<MTLDevice> device, NSString* path) {
+static id<MTLTexture> loadRadiance(id<MTLDevice> device, id<MTLBlitCommandEncoder> blit, NSString* path) {
     if (!path) return nil;
     NSData* data = [NSData dataWithContentsOfFile:path];
     const uint8_t* p = (const uint8_t*)data.bytes;
@@ -93,23 +96,29 @@ static id<MTLTexture> loadRadiance(id<MTLDevice> device, NSString* path) {
 
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                                                                   width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModeShared;
+    td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [device newTextureWithDescriptor:td];
-    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba.data() bytesPerRow:(size_t)w * 16];
+    size_t bpr = (size_t)w * 16;
+    size_t total = bpr * (size_t)h;
+    id<MTLBuffer> stage = [device newBufferWithBytes:rgba.data() length:total options:MTLResourceStorageModeShared];
+    [blit copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:total
+              sourceSize:MTLSizeMake(w, h, 1) toTexture:tex destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
     return tex;
 }
 
 EnvironmentAssets loadEnvironment(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     EnvironmentAssets env;
-    env.backdrop = loadBackdrop(device, findEnvAsset(@"pizzo_pernice_8k.jpg"));
-    env.radiance = loadRadiance(device, findEnvAsset(@"pizzo_pernice_1k.hdr"));
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    env.backdrop = loadBackdrop(device, blit, findEnvAsset(@"pizzo_pernice_8k.jpg"));
+    env.radiance = loadRadiance(device, blit, findEnvAsset(@"pizzo_pernice_1k.hdr"));
     if (!env.backdrop || !env.radiance) {
+        [blit endEncoding];
         fprintf(stderr, "Failed to load environment map\n");
         return env;
     }
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit generateMipmapsForTexture:env.backdrop];
     [blit endEncoding];
     [cb commit];

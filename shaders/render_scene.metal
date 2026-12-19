@@ -35,10 +35,32 @@ struct SceneFragOut {
     float depth [[depth(any)]];
 };
 
-fragment SceneFragOut fs_copy_scene(FullscreenOut in [[stage_in]],
+struct BgMrtOut {
+    float4 color [[color(0)]];
+    float bg_depth [[color(1)]];
+    float depth [[depth(any)]];
+};
+
+fragment BgMrtOut fs_copy_scene_mrt(float4 pos [[position]],
                                     texture2d<float, access::read> color [[texture(0)]],
                                     depth2d<float, access::read> depth [[texture(1)]]) {
-    uint2 p = uint2(in.pos.xy);
+    uint2 p = uint2(pos.xy);
+    float d = depth.read(p);
+    return {color.read(p), d, d};
+}
+
+struct SeedDepthOut {
+    float depth [[depth(any)]];
+};
+
+fragment SeedDepthOut fs_seed_depth_tbdr(float4 bg_depth [[color(1)]]) {
+    return {bg_depth.r};
+}
+
+fragment SceneFragOut fs_copy_scene(float4 pos [[position]],
+                                    texture2d<float, access::read> color [[texture(0)]],
+                                    depth2d<float, access::read> depth [[texture(1)]]) {
+    uint2 p = uint2(pos.xy);
     return {color.read(p), depth.read(p)};
 }
 
