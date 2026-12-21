@@ -54,6 +54,68 @@ kernel void bake_static_cover(
     static_cover[gid.y * f2w + gid.x] = key;
 }
 
+inline void raster_hiz_ellipse(device atomic_uint* hiz, uint off, uint lw, uint lh,
+                               float lu, float lv, float lr_x, float lr_y,
+                               float d, float radius, uint max_key, uint gen_base) {
+    int x0 = max(0, int(ceil(lu - lr_x)));
+    int x1 = min(int(lw) - 1, int(floor(lu + lr_x)) - 1);
+    int y0 = max(0, int(ceil(lv - lr_y)));
+    int y1 = min(int(lh) - 1, int(floor(lv + lr_y)) - 1);
+    if (x0 > x1 || y0 > y1) return;
+    float inv_rx = 1.0f / lr_x;
+    float inv_ry = 1.0f / lr_y;
+    for (int y = y0; y <= y1; y++) {
+        float dy_far = (fabs(float(y) + 0.5f - lv) + 0.5f) * inv_ry;
+        float dy2 = dy_far * dy_far;
+        if (dy2 >= 0.96f) continue;
+        float x_span = sqrt(0.96f - dy2) * lr_x - 0.5f;
+        if (x_span <= 0.0f) continue;
+        int rx0 = max(x0, int(ceil(lu - x_span - 0.5f)));
+        int rx1 = min(x1, int(floor(lu + x_span - 0.5f)));
+        uint row = off + uint(y) * lw;
+        for (int x = rx0; x <= rx1; x++) {
+            float dx_far = (fabs(float(x) + 0.5f - lu) + 0.5f) * inv_rx;
+            float r2_far = dx_far * dx_far + dy2;
+            if (r2_far >= 0.96f) continue;
+            uint idx = row + uint(x);
+            uint cur = atomic_load_explicit(&hiz[idx], memory_order_relaxed);
+            if (cur < max_key) {
+                uint key = depth_key_far(max(0.05f, d - radius * sqrt(1.0f - r2_far) * 0.98f), gen_base);
+                if (cur < key) atomic_fetch_max_explicit(&hiz[idx], key, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+inline bool hiz_rect_occluded(device const uint* hiz, uint off, uint stride,
+                              uint x0, uint y0, uint x1, uint y1, uint front_key) {
+    for (uint y = y0; y <= y1; y++) {
+        uint row = off + y * stride;
+        for (uint x = x0; x <= x1; x++) {
+            if (hiz[row + x] <= front_key) return false;
+        }
+    }
+    return true;
+}
+
+inline bool hiz_higher_occluded(device const uint* hiz, constant CullParams& cp,
+                                uint sx0, uint sy0, uint sx1, uint sy1, uint front_key) {
+    uint dsx = sx1 - sx0, dsy = sy1 - sy0;
+    if (dsx >= 2u || dsy >= 2u) {
+        if (hiz_rect_occluded(hiz, cp.off_mega, cp.mega_w,
+                              sx0 >> 2u, sy0 >> 2u, sx1 >> 2u, sy1 >> 2u, front_key)) return true;
+        return (dsx <= 8u && dsy <= 8u)
+            && hiz_rect_occluded(hiz, cp.off_super, cp.super_w, sx0, sy0, sx1, sy1, front_key);
+    }
+    if (dsx == 0u && dsy == 0u) return hiz[cp.off_super + sy0 * cp.super_w + sx0] > front_key;
+    uint srow0 = cp.off_super + sy0 * cp.super_w;
+    uint srow1 = srow0 + (dsy != 0u ? cp.super_w : 0u);
+    return !((hiz[srow0 + sx0] <= front_key)
+          || (dsx != 0u && hiz[srow0 + sx1] <= front_key)
+          || (dsy != 0u && hiz[srow1 + sx0] <= front_key)
+          || (dsx != 0u && dsy != 0u && hiz[srow1 + sx1] <= front_key));
+}
+
 [[max_total_threads_per_threadgroup(64)]]
 kernel void mark_spheres(
     device const uint2* particles [[buffer(0)]],
@@ -147,112 +209,20 @@ kernel void mark_spheres(
         if (atomic_load_explicit(&hiz[c_off + uint(ccy4) * cw + uint(ccx4)], memory_order_relaxed) >= max_key) return;
 
         if (min_r >= 64.0f) {
-            float mu = cx * 0.015625f;
-            float mv = cy * 0.015625f;
-            float mr_x = rx_px * 0.015625f;
-            float mr_y = ry_px * 0.015625f;
-            uint mw = cp.mega_w;
-            int mx0 = max(0, int(ceil(mu - mr_x)));
-            int mx1 = min(int(mw) - 1, int(floor(mu + mr_x)) - 1);
-            int my0 = max(0, int(ceil(mv - mr_y)));
-            int my1 = min(int(cp.mega_h) - 1, int(floor(mv + mr_y)) - 1);
-            if (mx0 <= mx1 && my0 <= my1) {
-                float inv_mrx = 1.0f / mr_x;
-                float inv_mry = 1.0f / mr_y;
-                uint m_off = cp.off_mega;
-                for (int my = my0; my <= my1; my++) {
-                    float dy_far = (fabs(float(my) + 0.5f - mv) + 0.5f) * inv_mry;
-                    float dy2 = dy_far * dy_far;
-                    if (dy2 >= 0.96f) continue;
-                    float x_span = sqrt(0.96f - dy2) * mr_x - 0.5f;
-                    if (x_span <= 0.0f) continue;
-                    int rx0 = max(mx0, int(ceil(mu - x_span - 0.5f)));
-                    int rx1 = min(mx1, int(floor(mu + x_span - 0.5f)));
-                    uint row = m_off + uint(my) * mw;
-                    for (int mx = rx0; mx <= rx1; mx++) {
-                        float dx_far = (fabs(float(mx) + 0.5f - mu) + 0.5f) * inv_mrx;
-                        float r2_far = dx_far * dx_far + dy2;
-                        if (r2_far >= 0.96f) continue;
-                        uint idx = row + uint(mx);
-                        uint cur = atomic_load_explicit(&hiz[idx], memory_order_relaxed);
-                        if (cur < max_key) {
-                            uint key = depth_key_far(max(0.05f, d - radius * sqrt(1.0f - r2_far) * 0.98f), gen_base);
-                            if (cur < key) atomic_fetch_max_explicit(&hiz[idx], key, memory_order_relaxed);
-                        }
-                    }
-                }
-            }
+            raster_hiz_ellipse(hiz, cp.off_mega, cp.mega_w, cp.mega_h,
+                               cx * 0.015625f, cy * 0.015625f, rx_px * 0.015625f, ry_px * 0.015625f,
+                               d, radius, max_key, gen_base);
             if (min_r >= 96.0f) return;
         }
 
         if (min_r >= 16.0f) {
-            float su = cx * 0.0625f;
-            float sv = cy * 0.0625f;
-            float sr_x = rx_px * 0.0625f;
-            float sr_y = ry_px * 0.0625f;
-            uint sw = cp.super_w;
-            int sx0 = max(0, int(ceil(su - sr_x)));
-            int sx1 = min(int(sw) - 1, int(floor(su + sr_x)) - 1);
-            int sy0 = max(0, int(ceil(sv - sr_y)));
-            int sy1 = min(int(cp.super_h) - 1, int(floor(sv + sr_y)) - 1);
-            if (sx0 <= sx1 && sy0 <= sy1) {
-                float inv_srx = 1.0f / sr_x;
-                float inv_sry = 1.0f / sr_y;
-                uint s_off = cp.off_super;
-                for (int sy = sy0; sy <= sy1; sy++) {
-                    float dy_far = (fabs(float(sy) + 0.5f - sv) + 0.5f) * inv_sry;
-                    float dy2 = dy_far * dy_far;
-                    if (dy2 >= 0.96f) continue;
-                    float x_span = sqrt(0.96f - dy2) * sr_x - 0.5f;
-                    if (x_span <= 0.0f) continue;
-                    int rx0 = max(sx0, int(ceil(su - x_span - 0.5f)));
-                    int rx1 = min(sx1, int(floor(su + x_span - 0.5f)));
-                    uint row = s_off + uint(sy) * sw;
-                    for (int sx = rx0; sx <= rx1; sx++) {
-                        float dx_far = (fabs(float(sx) + 0.5f - su) + 0.5f) * inv_srx;
-                        float r2_far = dx_far * dx_far + dy2;
-                        if (r2_far >= 0.96f) continue;
-                        uint idx = row + uint(sx);
-                        uint cur = atomic_load_explicit(&hiz[idx], memory_order_relaxed);
-                        if (cur < max_key) {
-                            uint key = depth_key_far(max(0.05f, d - radius * sqrt(1.0f - r2_far) * 0.98f), gen_base);
-                            if (cur < key) atomic_fetch_max_explicit(&hiz[idx], key, memory_order_relaxed);
-                        }
-                    }
-                }
-            }
+            raster_hiz_ellipse(hiz, cp.off_super, cp.super_w, cp.super_h,
+                               cx * 0.0625f, cy * 0.0625f, rx_px * 0.0625f, ry_px * 0.0625f,
+                               d, radius, max_key, gen_base);
             if (min_r >= 24.0f) return;
         }
 
-        int cx0 = max(0, int(ceil(cu - cr_x)));
-        int cx1 = min(int(cw) - 1, int(floor(cu + cr_x)) - 1);
-        int cy0 = max(0, int(ceil(cv - cr_y)));
-        int cy1 = min(int(cp.coarse_h) - 1, int(floor(cv + cr_y)) - 1);
-        if (cx0 <= cx1 && cy0 <= cy1) {
-            float inv_crx = 1.0f / cr_x;
-            float inv_cry = 1.0f / cr_y;
-            for (int cy_i = cy0; cy_i <= cy1; cy_i++) {
-                float dy_far = (fabs(float(cy_i) + 0.5f - cv) + 0.5f) * inv_cry;
-                float dy2 = dy_far * dy_far;
-                if (dy2 >= 0.96f) continue;
-                float x_span = sqrt(0.96f - dy2) * cr_x - 0.5f;
-                if (x_span <= 0.0f) continue;
-                int rx0 = max(cx0, int(ceil(cu - x_span - 0.5f)));
-                int rx1 = min(cx1, int(floor(cu + x_span - 0.5f)));
-                uint row = c_off + uint(cy_i) * cw;
-                for (int cx_i = rx0; cx_i <= rx1; cx_i++) {
-                    float dx_far = (fabs(float(cx_i) + 0.5f - cu) + 0.5f) * inv_crx;
-                    float r2_far = dx_far * dx_far + dy2;
-                    if (r2_far >= 0.96f) continue;
-                    uint idx = row + uint(cx_i);
-                    uint cur = atomic_load_explicit(&hiz[idx], memory_order_relaxed);
-                    if (cur < max_key) {
-                        uint key = depth_key_far(max(0.05f, d - radius * sqrt(1.0f - r2_far) * 0.98f), gen_base);
-                        if (cur < key) atomic_fetch_max_explicit(&hiz[idx], key, memory_order_relaxed);
-                    }
-                }
-            }
-        }
+        raster_hiz_ellipse(hiz, c_off, cw, cp.coarse_h, cu, cv, cr_x, cr_y, d, radius, max_key, gen_base);
         if (min_r >= 10.0f) return;
     }
 
@@ -451,31 +421,9 @@ kernel void cull_bins(
             int cy0 = py0 >> 2;
             int cy1 = py1 >> 2;
 
-            bool higher_occ = false;
-            if ((cx1 - cx0) >= 4 || (cy1 - cy0) >= 4) {
-                uint sx0 = uint(cx0 >> 2), sx1 = uint(cx1 >> 2);
-                uint sy0 = uint(cy0 >> 2), sy1 = uint(cy1 >> 2);
-                if ((sx1 - sx0) >= 2u || (sy1 - sy0) >= 2u) {
-                    uint mx0 = sx0 >> 2u, mx1 = sx1 >> 2u;
-                    uint my0 = sy0 >> 2u, my1 = sy1 >> 2u;
-                    higher_occ = true;
-                    for (uint my = my0; my <= my1 && higher_occ; my++) {
-                        uint mrow = cp.off_mega + my * cp.mega_w;
-                        for (uint mx = mx0; mx <= mx1; mx++) {
-                            if (hiz[mrow + mx] <= front_key) { higher_occ = false; break; }
-                        }
-                    }
-                }
-                if (!higher_occ && (sx1 - sx0) <= 8u && (sy1 - sy0) <= 8u) {
-                    higher_occ = true;
-                    for (uint sy = sy0; sy <= sy1 && higher_occ; sy++) {
-                        uint srow = cp.off_super + sy * cp.super_w;
-                        for (uint sx = sx0; sx <= sx1; sx++) {
-                            if (hiz[srow + sx] <= front_key) { higher_occ = false; break; }
-                        }
-                    }
-                }
-            }
+            bool higher_occ = ((cx1 - cx0) >= 4 || (cy1 - cy0) >= 4)
+                && hiz_higher_occluded(hiz, cp, uint(cx0 >> 2), uint(cy0 >> 2),
+                                       uint(cx1 >> 2), uint(cy1 >> 2), front_key);
 
             if (!higher_occ) {
                 if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 1024) {
@@ -669,43 +617,7 @@ kernel void prepare_spheres(
                         uint cy0 = uint(py0) >> 2u;
                         uint cy1 = uint(py1) >> 2u;
 
-                        bool higher_occ = false;
-                        uint sx0 = cx0 >> 2u;
-                        uint sx1 = cx1 >> 2u;
-                        uint sy0 = cy0 >> 2u;
-                        uint sy1 = cy1 >> 2u;
-                        if (sx0 == sx1 && sy0 == sy1) {
-                            higher_occ = (hiz[cp.off_super + sy0 * cp.super_w + sx0] > front_key);
-                        } else if ((sx1 - sx0) >= 2u || (sy1 - sy0) >= 2u) {
-                            uint mx0 = sx0 >> 2u;
-                            uint mx1 = sx1 >> 2u;
-                            uint my0 = sy0 >> 2u;
-                            uint my1 = sy1 >> 2u;
-                            higher_occ = true;
-                            for (uint my = my0; my <= my1 && higher_occ; my++) {
-                                uint mrow = cp.off_mega + my * cp.mega_w;
-                                for (uint mx = mx0; mx <= mx1; mx++) {
-                                    if (hiz[mrow + mx] <= front_key) { higher_occ = false; break; }
-                                }
-                            }
-                            if (!higher_occ && (sx1 - sx0) <= 8u && (sy1 - sy0) <= 8u) {
-                                higher_occ = true;
-                                for (uint sy = sy0; sy <= sy1 && higher_occ; sy++) {
-                                    uint srow = cp.off_super + sy * cp.super_w;
-                                    for (uint sx = sx0; sx <= sx1; sx++) {
-                                        if (hiz[srow + sx] <= front_key) { higher_occ = false; break; }
-                                    }
-                                }
-                            }
-                        } else {
-                            uint srow0 = cp.off_super + sy0 * cp.super_w;
-                            uint srow1 = srow0 + (sy1 != sy0 ? cp.super_w : 0u);
-                            bool s00 = hiz[srow0 + sx0] <= front_key;
-                            bool s10 = (sx1 != sx0) && hiz[srow0 + sx1] <= front_key;
-                            bool s01 = (sy1 != sy0) && hiz[srow1 + sx0] <= front_key;
-                            bool s11 = (sx1 != sx0 && sy1 != sy0) && hiz[srow1 + sx1] <= front_key;
-                            higher_occ = !(s00 || s10 || s01 || s11);
-                        }
+                        bool higher_occ = hiz_higher_occluded(hiz, cp, cx0 >> 2u, cy0 >> 2u, cx1 >> 2u, cy1 >> 2u, front_key);
 
                         bool coarse_occ = true;
                         if (!higher_occ) {
@@ -728,15 +640,7 @@ kernel void prepare_spheres(
                                     py1 = min(py1, int((((o01 || o11) ? cy1 : cy0) << 2u) + 3u));
                                 }
                             } else {
-                                for (uint cy_i = cy0; cy_i <= cy1 && coarse_occ; cy_i++) {
-                                    uint crow = cp.off_coarse + cy_i * cp.coarse_w;
-                                    for (uint cx_i = cx0; cx_i <= cx1; cx_i++) {
-                                        if (hiz[crow + cx_i] <= front_key) {
-                                            coarse_occ = false;
-                                            break;
-                                        }
-                                    }
-                                }
+                                coarse_occ = hiz_rect_occluded(hiz, cp.off_coarse, cp.coarse_w, cx0, cy0, cx1, cy1, front_key);
                             }
                         }
 

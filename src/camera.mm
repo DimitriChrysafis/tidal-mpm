@@ -16,7 +16,7 @@ static simd_float4x4 makeLookAtRH(simd_float3 eye, simd_float3 center, simd_floa
 }
 
 // Right-handed perspective projection into Metal clip space z in [0, 1]
-static simd_float4x4 makePerspectiveRH_ZO(float fovY, float aspect, float nearZ, float farZ) {
+simd_float4x4 makePerspectiveRH_ZO(float fovY, float aspect, float nearZ, float farZ) {
     float ys = 1.0f / std::tan(fovY * 0.5f);
     float xs = ys / std::max(aspect, 0.1f);
     float zs = farZ / (nearZ - farZ);

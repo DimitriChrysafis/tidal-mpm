@@ -11,33 +11,43 @@ struct DuckVertex {
     float3 color [[flat]];
 };
 
-vertex DuckVertex vs_duck(uint vid [[vertex_id]], uint idx [[instance_id]],
-                          constant RenderUniforms& u [[buffer(0)]], device const Duck* ducks [[buffer(1)]]) {
+struct DuckBasis {
+    float3 corner, center, row;
+    float3x3 rot;
+    float vz, pixel, scale;
+};
+
+inline DuckBasis duck_basis(uint vid, Duck d, constant RenderUniforms& u) {
     constexpr uint indices[] = {0,2,1, 0,3,2, 4,5,6, 4,6,7, 0,1,5, 0,5,4,
                                 3,7,6, 3,6,2, 0,4,7, 0,7,3, 1,2,6, 1,6,5};
-    constexpr float3 colors[] = {float3(1, 0.84, 0.07), float3(1, 0.76, 0.12),
-                                 float3(0.98, 0.42, 0.34), float3(0.32, 0.88, 0.72)};
     uint i = indices[vid];
-    float3 corner = float3((i ^ (i >> 1)) & 1, (i >> 1) & 1, i >> 2) * 2 - 1;
-    Duck d = ducks[idx];
     float cy = cos(d.pos_yaw.w), sy = sin(d.pos_yaw.w);
     float cp = cos(d.pitch), sp = sin(d.pitch);
     float cr = cos(d.roll), sr = sin(d.roll);
     float3x3 rot = float3x3(float3(cy, 0, -sy), float3(0, 1, 0), float3(sy, 0, cy))
                  * float3x3(float3(1, 0, 0), float3(0, cp, sp), float3(0, -sp, cp))
                  * float3x3(float3(cr, sr, 0), float3(-sr, cr, 0), float3(0, 0, 1));
-    float3x3 inv = transpose(rot);
-    float3 q = float3(0, 0.31, -0.01) + corner * float3(0.89, 0.90, 1.33);
     float3 center = d.pos_yaw.xyz;
     float3 row = float3(u.view[0].z, u.view[1].z, u.view[2].z);
     float vz = dot(row, center) + u.view[3].z;
-    float pixel = 2 * u.texel_size.y * max(-vz, 0.5f) / u.proj[1][1];
+    return {float3((i ^ (i >> 1)) & 1, (i >> 1) & 1, i >> 2) * 2.0f - 1.0f,
+            center, row, rot, vz, 2.0f * u.texel_size.y * max(-vz, 0.5f) / u.proj[1][1], d.scale};
+}
+
+vertex DuckVertex vs_duck(uint vid [[vertex_id]], uint idx [[instance_id]],
+                          constant RenderUniforms& u [[buffer(0)]], device const Duck* ducks [[buffer(1)]]) {
+    constexpr float3 colors[] = {float3(1, 0.84, 0.07), float3(1, 0.76, 0.12),
+                                 float3(0.98, 0.42, 0.34), float3(0.32, 0.88, 0.72)};
+    Duck d = ducks[idx];
+    DuckBasis b = duck_basis(vid, d, u);
+    float3x3 inv = transpose(b.rot);
+    float3 q = float3(0, 0.31, -0.01) + b.corner * float3(0.89, 0.90, 1.33);
     DuckVertex out;
-    out.position = u.proj * u.view * float4(center + rot * q * d.scale, 1);
+    out.position = u.proj * u.view * float4(b.center + b.rot * q * b.scale, 1);
     out.local = q;
-    out.eye = inv * (u.camera_pos_time.xyz - center) / d.scale;
-    out.depth_plane = float4(inv * row * d.scale, vz);
-    out.up_eps = float4(inv[1], max(0.035f, 0.30f * pixel) / d.scale);
+    out.eye = inv * (u.camera_pos_time.xyz - b.center) / b.scale;
+    out.depth_plane = float4(inv * b.row * b.scale, b.vz);
+    out.up_eps = float4(inv[1], max(0.035f, 0.30f * b.pixel) / b.scale);
     out.light = inv * float3(0.452885, 0.785001, 0.422693);
     out.fill = inv * float3(-0.621088, 0.450790, -0.641123);
     out.color = colors[d.style];
@@ -47,25 +57,11 @@ vertex DuckVertex vs_duck(uint vid [[vertex_id]], uint idx [[instance_id]],
 vertex float4 vs_duck_restore(uint vid [[vertex_id]], uint idx [[instance_id]],
                               constant RenderUniforms& u [[buffer(0)]],
                               device const Duck* ducks [[buffer(1)]]) {
-    constexpr uint indices[] = {0,2,1, 0,3,2, 4,5,6, 4,6,7, 0,1,5, 0,5,4,
-                                3,7,6, 3,6,2, 0,4,7, 0,7,3, 1,2,6, 1,6,5};
-    uint i = indices[vid];
-    float3 corner = float3((i ^ (i >> 1)) & 1, (i >> 1) & 1, i >> 2) * 2.0f - 1.0f;
-    Duck d = ducks[idx];
-    float cy = cos(d.pos_yaw.w), sy = sin(d.pos_yaw.w);
-    float cp = cos(d.pitch), sp = sin(d.pitch);
-    float cr = cos(d.roll), sr = sin(d.roll);
-    float3x3 rot = float3x3(float3(cy, 0, -sy), float3(0, 1, 0), float3(sy, 0, cy))
-                 * float3x3(float3(1, 0, 0), float3(0, cp, sp), float3(0, -sp, cp))
-                 * float3x3(float3(cr, sr, 0), float3(-sr, cr, 0), float3(0, 0, 1));
-    float3 center = d.pos_yaw.xyz;
-    float3 row = float3(u.view[0].z, u.view[1].z, u.view[2].z);
-    float vz = dot(row, center) + u.view[3].z;
-    float pixel = 2.0f * u.texel_size.y * max(-vz, 0.5f) / u.proj[1][1];
-    float pad = 3.0f * pixel / max(d.scale, 1e-4f);
+    DuckBasis b = duck_basis(vid, ducks[idx], u);
+    float pad = 3.0f * b.pixel / max(b.scale, 1e-4f);
     float3 half_ext = float3(0.89f, 0.90f, 1.33f) * 1.08f + pad;
-    float3 q = float3(0.0f, 0.31f, -0.01f) + corner * half_ext;
-    return u.proj * u.view * float4(center + rot * q * d.scale, 1.0f);
+    float3 q = float3(0.0f, 0.31f, -0.01f) + b.corner * half_ext;
+    return u.proj * u.view * float4(b.center + b.rot * q * b.scale, 1.0f);
 }
 
 inline float smooth_union(float a, float b, float k) {

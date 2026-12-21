@@ -190,7 +190,7 @@ fragment float fs_fluid_thick(
 }
 
 // =========================================================================
-// 3. Exact Truong & Yuksel (2018) Narrow-Range Depth Filter (16x16)
+// 3. Exact Truong & Yuksel (2018) Narrow-Range Depth Filter (16x16 / 8x32)
 //    Dynamic front/behind range expansion + behind clamping + pair symmetry
 // =========================================================================
 
@@ -497,37 +497,6 @@ vertex SsfrVsOut vs_ssfr_fullscreen(uint vid [[vertex_id]]) {
     out.pos = float4(p, 0.0f, 1.0f);
     out.uv = float2(p.x * 0.5f + 0.5f, 0.5f - p.y * 0.5f);
     return out;
-}
-
-inline float hash21(float2 p) {
-    float3 p3 = fract(float3(p.x, p.y, p.x) * 0.1031f);
-    p3 += dot(p3, p3.yzx + 33.33f);
-    return fract((p3.x + p3.y) * p3.z);
-}
-
-inline float2 hash22(float2 p) {
-    return float2(hash21(p + float2(3.7f, 9.1f)), hash21(p + float2(17.3f, 5.9f)));
-}
-
-// Distance-stable Worley cellular bubble lace (returns F1, F2, cell_id)
-inline float3 worley_foam(float2 p) {
-    float2 ip = floor(p);
-    float f1 = 8.0f, f2 = 8.0f, cid = 0.0f;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            float2 g = ip + float2(float(x), float(y));
-            float2 o = g + float2(0.12f) + float2(0.76f) * hash22(g);
-            float d2 = dot(p - o, p - o);
-            if (d2 < f1) {
-                f2 = f1;
-                f1 = d2;
-                cid = hash21(g + float2(19.19f));
-            } else if (d2 < f2) {
-                f2 = d2;
-            }
-        }
-    }
-    return float3(sqrt(f1), sqrt(f2), cid);
 }
 
 inline float3 capillary_ripple_grad(float3 wp, float t) {
@@ -851,19 +820,20 @@ fragment half4 fs_ssfr_composite(
                     step_s *= 2.15f;
                 }
             }
-            for (int b = 0; b < 1 && hit; b++) {
+            if (hit) {
                 float3 mid = 0.5f * (prev_ssr + p_ssr);
                 float4 cc = u.proj * float4(mid, 1.0f);
-                if (cc.w <= 0.1f) break;
-                float2 suv = float2(cc.x / cc.w * 0.5f + 0.5f, 0.5f - cc.y / cc.w * 0.5f);
-                uint2 sq = uint2(clamp(int2(suv * float2(dims)), int2(0), max_p));
-                float fd = unpack_depth(fluid_tex.read(sq).r);
-                float sd = min(linearize_depth(bg_depth_tex.read(sq).r, u), (fd < 9e4f) ? fd : 1e9f);
-                if (sd < 900.0f && -mid.z >= sd - r_world * 0.5f) {
-                    p_ssr = mid;
-                    hit_uv = suv;
-                } else {
-                    prev_ssr = mid;
+                if (cc.w > 0.1f) {
+                    float2 suv = float2(cc.x / cc.w * 0.5f + 0.5f, 0.5f - cc.y / cc.w * 0.5f);
+                    uint2 sq = uint2(clamp(int2(suv * float2(dims)), int2(0), max_p));
+                    float fd = unpack_depth(fluid_tex.read(sq).r);
+                    float sd = min(linearize_depth(bg_depth_tex.read(sq).r, u), (fd < 9e4f) ? fd : 1e9f);
+                    if (sd < 900.0f && -mid.z >= sd - r_world * 0.5f) {
+                        p_ssr = mid;
+                        hit_uv = suv;
+                    } else {
+                        prev_ssr = mid;
+                    }
                 }
             }
             if (hit) {

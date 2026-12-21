@@ -52,14 +52,6 @@ inline uint brick_local_index(int x, int y, int z) {
     return uint(((x & 7) << 6) | ((y & 7) << 3) | (z & 7));
 }
 
-inline int3 decode_b6(uint bin) {
-    int bz  = int(bin % B6_Z);
-    int tmp = int(bin / B6_Z);
-    int by  = tmp % B6_Y;
-    int bx  = tmp / B6_Y;
-    return int3(bx, by, bz);
-}
-
 inline uint pack_cell_coord(uint x, uint y, uint z) {
     return (x << 20u) | (y << 10u) | z;
 }

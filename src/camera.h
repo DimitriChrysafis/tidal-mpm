@@ -1,6 +1,8 @@
 #pragma once
 #include <simd/simd.h>
 
+simd_float4x4 makePerspectiveRH_ZO(float fovY, float aspect, float nearZ, float farZ);
+
 struct OrbitCamera {
     simd_float3 target;
     float yaw, pitch, distance;

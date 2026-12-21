@@ -4,21 +4,15 @@
 #include <metal_stdlib>
 using namespace metal;
 #define SHARED_FLOAT2 float2
-#define SHARED_FLOAT3 float3
 #define SHARED_FLOAT4 float4
 #define SHARED_UINT2  uint2
-#define SHARED_UINT4  uint4
-#define SHARED_INT4   int4
 #define SHARED_MAT4   float4x4
 #else
 #include <stdint.h>
 #include <simd/simd.h>
 #define SHARED_FLOAT2 simd_float2
-#define SHARED_FLOAT3 simd_float3
 #define SHARED_FLOAT4 simd_float4
 #define SHARED_UINT2  simd_uint2
-#define SHARED_UINT4  simd_uint4
-#define SHARED_INT4   simd_int4
 #define SHARED_MAT4   simd_float4x4
 #endif
 
@@ -29,9 +23,6 @@ using namespace metal;
 #define BLOCKS_X ((BOX_X + 7) / 8)
 #define BLOCKS_Y ((BOX_Y + 7) / 8)
 #define BLOCKS_Z ((BOX_Z + 7) / 8)
-#define GRID_X (BLOCKS_X * 8)
-#define GRID_Y (BLOCKS_Y * 8)
-#define GRID_Z (BLOCKS_Z * 8)
 #define TOTAL_BLOCKS (BLOCKS_X * BLOCKS_Y * BLOCKS_Z)
 #define BRICK_MAP_SIZE (TOTAL_BLOCKS + 4)
 #define MAX_BRICKS 24576
@@ -44,10 +35,6 @@ using namespace metal;
 
 #define FP_MULT 65536.0f
 #define INV_FP_MULT (1.0f / FP_MULT)
-
-#define POOL_CENTER_X 180.0f
-#define POOL_CENTER_Z 180.0f
-#define POOL_WATER_Y 36.0f
 
 #define PLANK_COUNT 8
 #define WATERFALL_START 11
@@ -95,7 +82,7 @@ struct SimParams {
 
 struct RenderUniforms {
     SHARED_FLOAT2 texel_size;
-    float sphere_diameter;
+    float _pad0;
     float half_size;
 
     SHARED_MAT4 inv_proj;
@@ -116,7 +103,6 @@ struct CullParams {
     uint32_t w;
     uint32_t h;
     uint32_t pad_w;
-    uint32_t pad_h;
     uint32_t coarse_w;
     uint32_t coarse_h;
     uint32_t super_w;

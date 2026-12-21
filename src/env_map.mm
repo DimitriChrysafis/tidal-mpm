@@ -22,6 +22,23 @@ static NSString* findEnvAsset(NSString* filename) {
     return nil;
 }
 
+static id<MTLTexture> uploadTexture2D(id<MTLDevice> device, id<MTLBlitCommandEncoder> blit,
+                                      MTLPixelFormat fmt, size_t w, size_t h, bool mipmapped,
+                                      const void* data, size_t bpr) {
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w height:h mipmapped:mipmapped];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    size_t total = bpr * h;
+    id<MTLBuffer> stage = [device newBufferWithBytes:data length:total options:MTLResourceStorageModeShared];
+    if (!tex || !stage) return nil;
+    [blit copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:total
+              sourceSize:MTLSizeMake(w, h, 1) toTexture:tex destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
+    return tex;
+}
+
 static id<MTLTexture> loadBackdrop(id<MTLDevice> device, id<MTLBlitCommandEncoder> blit, NSString* path) {
     if (!path) return nil;
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], nullptr);
@@ -48,18 +65,7 @@ static id<MTLTexture> loadBackdrop(id<MTLDevice> device, id<MTLBlitCommandEncode
     CGContextRelease(ctx);
     CGColorSpaceRelease(cs);
     CGImageRelease(img);
-
-    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
-                                                                                  width:w height:h mipmapped:YES];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
-    id<MTLBuffer> stage = [device newBufferWithBytes:px.data() length:px.size() options:MTLResourceStorageModeShared];
-    if (!tex || !stage) return nil;
-    [blit copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:w * 4 sourceBytesPerImage:px.size()
-              sourceSize:MTLSizeMake(w, h, 1) toTexture:tex destinationSlice:0 destinationLevel:0
-       destinationOrigin:MTLOriginMake(0, 0, 0)];
-    return tex;
+    return uploadTexture2D(device, blit, MTLPixelFormatRGBA8Unorm_sRGB, w, h, true, px.data(), w * 4);
 }
 
 // Radiance .hdr (new-style RLE RGBE)
@@ -116,34 +122,7 @@ static id<MTLTexture> loadRadiance(id<MTLDevice> device, id<MTLBlitCommandEncode
         }
     }
 
-    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
-                                                                                  width:w height:h mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
-    size_t bpr = (size_t)w * 16;
-    size_t total = bpr * (size_t)h;
-    id<MTLBuffer> stage = [device newBufferWithBytes:rgba.data() length:total options:MTLResourceStorageModeShared];
-    if (!tex || !stage) return nil;
-    [blit copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:total
-              sourceSize:MTLSizeMake(w, h, 1) toTexture:tex destinationSlice:0 destinationLevel:0
-       destinationOrigin:MTLOriginMake(0, 0, 0)];
-    return tex;
-}
-
-static id<MTLTexture> makeFallbackTex(id<MTLDevice> device, id<MTLBlitCommandEncoder> blit,
-                                      MTLPixelFormat fmt, const void* pixel, size_t bpr, bool mipmapped) {
-    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:1 height:1 mipmapped:mipmapped];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
-    id<MTLBuffer> stage = [device newBufferWithBytes:pixel length:bpr options:MTLResourceStorageModeShared];
-    if (!tex || !stage) return nil;
-    [blit copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bpr
-              sourceSize:MTLSizeMake(1, 1, 1) toTexture:tex destinationSlice:0 destinationLevel:0
-       destinationOrigin:MTLOriginMake(0, 0, 0)];
-    return tex;
+    return uploadTexture2D(device, blit, MTLPixelFormatRGBA32Float, (size_t)w, (size_t)h, false, rgba.data(), (size_t)w * 16);
 }
 
 EnvironmentAssets loadEnvironment(id<MTLDevice> device, id<MTLCommandQueue> queue) {
@@ -156,8 +135,8 @@ EnvironmentAssets loadEnvironment(id<MTLDevice> device, id<MTLCommandQueue> queu
         fprintf(stderr, "Failed to load environment map, using fallback sky\n");
         const uint8_t fb8[4] = { 112, 148, 192, 255 };
         const float fb32[4] = { 0.45f, 0.62f, 0.85f, 1.0f };
-        if (!env.backdrop) env.backdrop = makeFallbackTex(device, blit, MTLPixelFormatRGBA8Unorm_sRGB, fb8, 4, true);
-        if (!env.radiance) env.radiance = makeFallbackTex(device, blit, MTLPixelFormatRGBA32Float, fb32, 16, false);
+        if (!env.backdrop) env.backdrop = uploadTexture2D(device, blit, MTLPixelFormatRGBA8Unorm_sRGB, 1, 1, true, fb8, 4);
+        if (!env.radiance) env.radiance = uploadTexture2D(device, blit, MTLPixelFormatRGBA32Float, 1, 1, false, fb32, 16);
     }
     if (env.backdrop && env.backdrop.mipmapLevelCount > 1) {
         [blit generateMipmapsForTexture:env.backdrop];

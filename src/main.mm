@@ -103,11 +103,10 @@ static RenderUniforms makeRenderUniforms(const OrbitCamera& cam,
                                          uint32_t w, uint32_t h,
                                          float radius,
                                          bool fluidMode,
-                                         float thickScale = 1.0f,
-                                         float densityInvCbrt = 1.0f) {
+                                         float thickScale,
+                                         float densityInvCbrt) {
     RenderUniforms u = {};
     u.texel_size      = simd_make_float2(1.0f / (float)std::max(1u, w), 1.0f / (float)std::max(1u, h));
-    u.sphere_diameter = radius * 2.0f;
     u.half_size       = radius;
     u.inv_proj        = cam.invProj;
     u.proj            = cam.proj;

@@ -5,7 +5,7 @@ using namespace metal;
 
 // =========================================================================
 // Photographic HDRI backdrop
-// All scene passes output linear HDR into RGBA16Float
+// All scene passes output linear HDR into RG11B10Float
 // =========================================================================
 
 struct FullscreenOut {
@@ -24,10 +24,6 @@ vertex FullscreenOut vs_fullscreen(uint vid [[vertex_id]]) {
     out.pos = float4(p, 0.0f, 1.0f);
     out.uv = float2(p.x * 0.5f + 0.5f, 0.5f - p.y * 0.5f);
     return out;
-}
-
-inline float3 rotated_sun_dir(float4 lp) {
-    return env_sun_dir(lp);
 }
 
 struct SceneFragOut {

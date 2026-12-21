@@ -1,9 +1,7 @@
 #pragma once
 #import <Metal/Metal.h>
-#import <MetalKit/MetalKit.h>
 #include "shared_types.h"
 #include "env_map.h"
-#include <vector>
 
 class FluidRenderer {
 public:
@@ -132,7 +130,7 @@ private:
     id<MTLDepthStencilState> depthLessEqualNoWrite_;
     id<MTLDepthStencilState> depthDisabled_;
 
-    // Offscreen targets (Linear HDR RGBA16Float + Memoryless Depth on Apple9)
+    // Offscreen targets (Linear HDR RG11B10Float + Memoryless Depth on Apple9)
     id<MTLTexture> bgColorTex_ = nil;
     id<MTLTexture> hdrColorTex_ = nil;
     id<MTLTexture> bgDepthR32_ = nil;

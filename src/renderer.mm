@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "camera.h"
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -18,15 +19,25 @@ static id<MTLComputePipelineState> makeComputePSO(id<MTLDevice> dev, id<MTLLibra
     return pso;
 }
 
-static simd_float4x4 makeCubePerspective(float nearZ, float farZ) {
-    // 90 deg FOV, aspect 1.0, Metal [0, 1] depth
-    float zs = farZ / (nearZ - farZ);
-    simd_float4x4 m = {};
-    m.columns[0] = simd_make_float4(1.0f, 0.0f, 0.0f, 0.0f);
-    m.columns[1] = simd_make_float4(0.0f, 1.0f, 0.0f, 0.0f);
-    m.columns[2] = simd_make_float4(0.0f, 0.0f, zs, -1.0f);
-    m.columns[3] = simd_make_float4(0.0f, 0.0f, nearZ * zs, 0.0f);
-    return m;
+static id<MTLRenderPipelineState> makeRenderPSO(
+    id<MTLDevice> dev, id<MTLLibrary> lib, NSString* vsName, NSString* fsName,
+    MTLPixelFormat color0, MTLPixelFormat depth = MTLPixelFormatInvalid,
+    MTLPrimitiveTopologyClass topo = MTLPrimitiveTopologyClassUnspecified,
+    void (^configure)(MTLRenderPipelineDescriptor*) = nullptr) {
+    MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = [lib newFunctionWithName:vsName];
+    rpd.fragmentFunction = [lib newFunctionWithName:fsName];
+    rpd.colorAttachments[0].pixelFormat = color0;
+    rpd.depthAttachmentPixelFormat = depth;
+    rpd.inputPrimitiveTopology = topo;
+    if (configure) configure(rpd);
+    NSError* err = nil;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (err || !pso) {
+        fprintf(stderr, "Render PSO failed (%s/%s): %s\n",
+                vsName.UTF8String, fsName.UTF8String, err.localizedDescription.UTF8String);
+    }
+    return pso;
 }
 
 static simd_float4x4 makeCubeView(simd_float3 eye, simd_float3 dir, simd_float3 right, simd_float3 up) {
@@ -89,137 +100,51 @@ FluidRenderer::FluidRenderer(id<MTLDevice> device, id<MTLLibrary> library, MTLPi
     dsd.depthWriteEnabled = NO;
     depthDisabled_ = [device newDepthStencilStateWithDescriptor:dsd];
 
-    NSError* err = nil;
     const MTLPixelFormat hdrFmt = MTLPixelFormatRG11B10Float;
+    const MTLPixelFormat d32 = MTLPixelFormatDepth32Float;
+    const MTLPrimitiveTopologyClass pts = MTLPrimitiveTopologyClassPoint;
+    const MTLPrimitiveTopologyClass any = MTLPrimitiveTopologyClassUnspecified;
 
-    // 1. HDRI backdrop (Linear HDR)
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_scene_opaque"];
-        rpd.colorAttachments[0].pixelFormat = hdrFmt;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        scenePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "scenePSO error: %s\n", err.localizedDescription.UTF8String);
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_copy_scene"];
-        copyScenePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "copyScenePSO error: %s\n", err.localizedDescription.UTF8String);
-    }
+    auto makeBgPSO = [&](NSString* vs, NSString* fs, MTLColorWriteMask m01,
+                         MTLColorWriteMask m2, MTLPrimitiveTopologyClass topo = any) {
+        return makeRenderPSO(device, library, vs, fs, hdrFmt, d32, topo, ^(MTLRenderPipelineDescriptor* rpd) {
+            rpd.colorAttachments[0].writeMask = m01;
+            rpd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+            rpd.colorAttachments[1].writeMask = m01;
+            rpd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Uint;
+            rpd.colorAttachments[2].writeMask = m2;
+        });
+    };
 
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.colorAttachments[0].pixelFormat = hdrFmt;
-        rpd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
-        rpd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Uint;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    scenePSO_     = makeRenderPSO(device, library, @"vs_fullscreen", @"fs_scene_opaque", hdrFmt, d32);
+    copyScenePSO_ = makeRenderPSO(device, library, @"vs_fullscreen", @"fs_copy_scene", hdrFmt, d32);
+    copySceneBgPSO_      = makeBgPSO(@"vs_fullscreen", @"fs_copy_scene_mrt", MTLColorWriteMaskAll, MTLColorWriteMaskNone);
+    duckRestoreBgPSO_    = makeBgPSO(@"vs_duck_restore", @"fs_copy_scene_mrt", MTLColorWriteMaskAll, MTLColorWriteMaskNone);
+    duckBgPSO_           = makeBgPSO(@"vs_duck", @"fs_duck_mrt", MTLColorWriteMaskAll, MTLColorWriteMaskNone);
+    seedDepthTbdrPSO_    = makeBgPSO(@"vs_ssfr_fullscreen", @"fs_seed_depth_tbdr", MTLColorWriteMaskNone, MTLColorWriteMaskNone);
+    fluidDepthMergedPSO_ = makeBgPSO(@"vs_fluid_depth", @"fs_fluid_depth_mrt", MTLColorWriteMaskNone, MTLColorWriteMaskAll, pts);
+    riverPSO_  = makeRenderPSO(device, library, @"vs_river", @"fs_river", hdrFmt, d32);
+    duckPSO_   = makeRenderPSO(device, library, @"vs_duck", @"fs_duck", hdrFmt, d32);
+    spherePSO_ = makeRenderPSO(device, library, @"vs_sphere", @"fs_sphere", hdrFmt, d32, pts);
 
-        rpd.colorAttachments[2].writeMask = MTLColorWriteMaskNone;
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_copy_scene_mrt"];
-        copySceneBgPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "copySceneBgPSO error: %s\n", err.localizedDescription.UTF8String);
-
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck_restore"];
-        duckRestoreBgPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "duckRestoreBgPSO error: %s\n", err.localizedDescription.UTF8String);
-
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_duck_mrt"];
-        duckBgPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "duckBgPSO error: %s\n", err.localizedDescription.UTF8String);
-
+    auto noColor = ^(MTLRenderPipelineDescriptor* rpd) {
         rpd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
-        rpd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_ssfr_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_seed_depth_tbdr"];
-        seedDepthTbdrPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "seedDepthTbdrPSO error: %s\n", err.localizedDescription.UTF8String);
-
-        rpd.colorAttachments[2].writeMask = MTLColorWriteMaskAll;
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_fluid_depth"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_fluid_depth_mrt"];
-        rpd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
-        fluidDepthMergedPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "fluidDepthMergedPSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_river"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_river"];
-        rpd.colorAttachments[0].pixelFormat = hdrFmt;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        riverPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "riverPSO error: %s\n", err.localizedDescription.UTF8String);
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_duck"];
-        duckPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "duckPSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-
-    // 3. Particle spheres pipeline (Point sprites + conservative depth(greater), Linear HDR)
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_sphere"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_sphere"];
-        rpd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
-        rpd.colorAttachments[0].pixelFormat = hdrFmt;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        spherePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "spherePSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-
-    // 4. SSFR half-res additive thickness splat (r16float)
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_ssfr_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_downsample_bg_depth_r32"];
-        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
-        rpd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        thickDepthDownsamplePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "thickDepthDownsamplePSO error: %s\n", err.localizedDescription.UTF8String);
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_duck_restore"];
-        duckThickRestorePSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "duckThickRestorePSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_fluid_thick"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_fluid_thick"];
-        rpd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
-        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
-        rpd.colorAttachments[0].blendingEnabled = YES;
-        rpd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-        rpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-        rpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
-        rpd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-        rpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-        rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
-        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        fluidThickPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "fluidThickPSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-
-    // 6. SSFR photorealistic floating sky-water composite (Linear HDR)
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_ssfr_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_ssfr_composite"];
-        rpd.colorAttachments[0].pixelFormat = hdrFmt;
-        ssfrCompPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "ssfrCompPSO error: %s\n", err.localizedDescription.UTF8String);
-    }
-
-    // 7. Final Unified AgX HDR -> sRGB Tone-Map + Dual-Kawase Bloom pass
-    {
-        MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-        rpd.vertexFunction = [library newFunctionWithName:@"vs_ssfr_fullscreen"];
-        rpd.fragmentFunction = [library newFunctionWithName:@"fs_tonemap_agx"];
-        rpd.colorAttachments[0].pixelFormat = colorFormat_;
-        tonemapPSO_ = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
-        if (err) fprintf(stderr, "tonemapPSO error: %s\n", err.localizedDescription.UTF8String);
-    }
+    };
+    thickDepthDownsamplePSO_ = makeRenderPSO(device, library, @"vs_ssfr_fullscreen", @"fs_downsample_bg_depth_r32", MTLPixelFormatR16Float, d32, any, noColor);
+    duckThickRestorePSO_     = makeRenderPSO(device, library, @"vs_duck_restore", @"fs_downsample_bg_depth_r32", MTLPixelFormatR16Float, d32, any, noColor);
+    fluidThickPSO_ = makeRenderPSO(device, library, @"vs_fluid_thick", @"fs_fluid_thick", MTLPixelFormatR16Float, d32, pts,
+        ^(MTLRenderPipelineDescriptor* rpd) {
+            MTLRenderPipelineColorAttachmentDescriptor* a = rpd.colorAttachments[0];
+            a.blendingEnabled = YES;
+            a.rgbBlendOperation = MTLBlendOperationAdd;
+            a.sourceRGBBlendFactor = MTLBlendFactorOne;
+            a.destinationRGBBlendFactor = MTLBlendFactorOne;
+            a.alphaBlendOperation = MTLBlendOperationAdd;
+            a.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        });
+    ssfrCompPSO_ = makeRenderPSO(device, library, @"vs_ssfr_fullscreen", @"fs_ssfr_composite", hdrFmt);
+    tonemapPSO_  = makeRenderPSO(device, library, @"vs_ssfr_fullscreen", @"fs_tonemap_agx", colorFormat_);
 
     bakeEnvCubemap(library);
 }
@@ -242,17 +167,10 @@ void FluidRenderer::bakeEnvCubemap(id<MTLLibrary> library) {
     dd.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> cubeDepth = [device_ newTextureWithDescriptor:dd];
 
-    NSError* err = nil;
-    MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
-    rpd.vertexFunction = [library newFunctionWithName:@"vs_fullscreen"];
-    rpd.fragmentFunction = [library newFunctionWithName:@"fs_scene_opaque"];
-    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-    rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    id<MTLRenderPipelineState> bakePSO = [device_ newRenderPipelineStateWithDescriptor:rpd error:&err];
-    if (!bakePSO) {
-        fprintf(stderr, "Cubemap bake PSO failed: %s\n", err.localizedDescription.UTF8String);
-        return;
-    }
+    id<MTLRenderPipelineState> bakePSO = makeRenderPSO(
+        device_, library, @"vs_fullscreen", @"fs_scene_opaque",
+        MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float);
+    if (!bakePSO) return;
 
     struct FaceBasis { simd_float3 dir, right, up; };
     const FaceBasis faces[6] = {
@@ -265,7 +183,7 @@ void FluidRenderer::bakeEnvCubemap(id<MTLLibrary> library) {
     };
 
     simd_float3 eye = simd_make_float3(0.0f, 0.0f, 0.0f);
-    simd_float4x4 proj = makeCubePerspective(0.5f, 7500.0f);
+    simd_float4x4 proj = makePerspectiveRH_ZO(float(M_PI_2), 1.0f, 0.5f, 7500.0f);
     simd_float4x4 invProj = simd_inverse(proj);
 
     id<MTLCommandQueue> q = [device_ newCommandQueue];
@@ -515,7 +433,6 @@ void FluidRenderer::prepareCull(id<MTLBlitCommandEncoder> blit, uint32_t numPart
         texW_,
         texH_,
         hiZPadW_,
-        hiZPadH_,
         hiZCoarseW_,
         hiZCoarseH_,
         hiZSuperW_,

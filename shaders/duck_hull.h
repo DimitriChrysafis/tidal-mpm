@@ -32,14 +32,6 @@ inline uint nearby_ducks_precleared(threadgroup Hulls& cache, device const Duck*
     return min(16u, atomic_load_explicit(&cache.count, memory_order_relaxed));
 }
 
-inline uint nearby_ducks(threadgroup Hulls& cache, device const Duck* ducks, uint count,
-                         uint lid, uint threads, float3 center, float radius) {
-    if (count <= 1u) return 0u;
-    if (lid == 0u) atomic_store_explicit(&cache.count, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return nearby_ducks_precleared(cache, ducks, count, lid, threads, center, radius);
-}
-
 inline void collide_ducks(thread float3& p, thread float3& v, threadgroup const Hulls& cache,
                           uint count, float ts, bool particle) {
     for (uint i = 0; i < count; ++i) {

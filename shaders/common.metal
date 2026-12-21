@@ -95,17 +95,6 @@ inline float alps_hash21(float2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-inline float alps_vnoise(float2 p) {
-    float2 i = floor(p);
-    float2 f = fract(p);
-    float2 u = f * f * (3.0f - 2.0f * f);
-    float a = alps_hash21(i);
-    float b = alps_hash21(i + float2(1.0f, 0.0f));
-    float c = alps_hash21(i + float2(0.0f, 1.0f));
-    float d = alps_hash21(i + float2(1.0f, 1.0f));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
 inline float alps_ign(float2 px, float frame) {
     return fract(52.9829189f * fract(0.06711056f * px.x + 0.00583715f * px.y + 0.7548777f * frame));
 }
